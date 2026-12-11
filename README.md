@@ -1,0 +1,145 @@
+# pi-auto-router
+
+One selectable virtual model for [pi](https://github.com/earendil-works/pi-coding-agent)
+that routes every request to the right backend.
+
+Each new user message is classified by a **local Jev-style decision model** —
+[openjev](https://huggingface.co/openjev), served by [oMLX](https://github.com/jundot/omlx)
+on macOS or [llama.cpp](https://llama.app) ≥ 0.6.0 on Linux, on your own machines:
+
+- demanding work → your **strong** model
+- web-research work → your **researcher** model
+- everything else → your **workhorse** model
+- thinking level `high`/`max` always forces the strong model (Ctrl+P stays a manual escalation)
+
+Everything else is reliability plumbing so a classifier problem never breaks a turn:
+
+- continuations and retries **stick** to the model already answering the turn
+  (keeps prompt caches and thinking signatures valid)
+- steering mid-turn reuses the stored routing decision, no second classification
+- compaction summaries (`direct`) always go to the workhorse
+- if the classifier is unreachable, down, or slow, the router falls back to a pure
+  thinking-level map — the turn never fails because of routing
+- every decision is logged to a local JSONL file for later tuning
+
+All machine-specific configuration (your provider, model IDs, classifier key) lives
+in `~/.pi/agent/auto-router.json` — never in this repo, no environment variables.
+
+## Install
+
+1. Your models must already appear in `pi --list-models` — any provider works,
+   including a [vendor-neutral inference gateway](https://github.com/fullsend-ai/pi-inference-gateway).
+
+2. Point Pi at the extension. Either add its **absolute** path to
+   `~/.pi/agent/settings.json`:
+
+   ```json
+   { "extensions": ["/Users/<you>/Development/pi-auto-router/extensions/auto-router.ts"] }
+   ```
+
+   or symlink it into the auto-discovered extensions directory:
+
+   ```bash
+   ln -sf /path/to/pi-auto-router/extensions/auto-router.ts ~/.pi/agent/extensions/
+   ```
+
+3. Copy [config.example.json](config.example.json) to `~/.pi/agent/auto-router.json`
+   and set your `provider` and the three models (full `provider/model-id` strings,
+   as `pi --list-models` shows them).
+
+4. Restart Pi. `pi --list-models auto` must list `auto` under your provider.
+
+### Classifier backends
+
+The classifier endpoint defaults (`http://127.0.0.1:8000/v1/systemone`,
+`OpenJev-Flash-9B-MLX-4bit`) match oMLX; override `classifier.*` in your config
+for anything else.
+
+**macOS (Apple Silicon) — oMLX:**
+
+1. [Install oMLX](https://github.com/jundot/omlx) (macOS 15+, M1+), start it
+   (`omlx start`), note the API key it generated (`~/.omlx/settings.json`, `api_key`).
+2. Download the decision model (~5 GB):
+
+   ```bash
+   curl -X POST http://127.0.0.1:8000/admin/api/hf/download \
+     -H "Authorization: Bearer <your-omlx-api-key from step 1>" \
+     -H 'Content-Type: application/json' \
+     -d '{"repo_id": "openjev/OpenJev-Flash-9B-MLX-4bit"}'
+   ```
+
+3. Put that key in your config's `classifier.key`. A warm classifier answers in
+   ~0.5–3 s; a cold wake once after idle can take ~20 s (the router tolerates up
+   to `classifier.timeoutMs`).
+
+**Linux — llama.cpp ≥ 0.6.0 *unverified, expect to debug*:**
+
+Assembled from llama.cpp's docs but not yet run through this flow on a real Linux
+box — patches welcome. oMLX is Apple-Silicon-only; llama.cpp serves the same
+`/v1/systemone` decision endpoint from GGUF decision models:
+
+```bash
+curl -LsSf https://llama.app/install.sh | sh     # router listens on 127.0.0.1:9931
+```
+
+Download `openjev/OpenJev-Flash-9B-GGUF` (from inside pi: `/llama` →
+*Download model…*), then in your config:
+
+```json
+"classifier": { "url": "http://127.0.0.1:9931/v1/systemone", "model": "<id from: curl -s http://127.0.0.1:9931/v1/models | jq -r '.data[].id' | grep -i openjev>", "key": "" }
+```
+
+Without a GPU the 9B 4-bit prefill takes seconds rather than the ~0.5 s measured
+on an M4 Pro; raise `classifier.timeoutMs` if turns hit the fallback.
+
+**No classifier:** works fine — routing degrades to the thinking-level map.
+
+## Verify
+
+```bash
+pi --list-models auto                        # "auto" under your provider
+pi -p --no-session --mode json --model '<your-provider>/auto:low' \
+  'Find the race condition in a token-refresh middleware. No tools, just the analysis.' \
+  | grep message_start                       # -> your strong model
+pi -p --no-session --mode json --model '<your-provider>/auto:low' 'Reply with exactly: ok' \
+  | grep message_start                       # -> your workhorse
+tail ~/.pi/agent/auto-router.jsonl           # source, routed model, probabilities
+```
+
+`"source": "fallback"` means the classifier was unreachable. A **cold** classifier
+may fail once right after boot or idle — rerun before concluding the config is wrong.
+
+### How it decides — configuration reference
+
+| Config key | Default | Meaning |
+|---|---|---|
+| `provider` | *(required)* | provider under which the virtual model `auto` is listed |
+| `models.workhorse` | *(required)* | `provider/model-id` for ordinary work, compaction, and fallbacks |
+| `models.strong` | *(required)* | backend for `complex` and high/max escalations |
+| `models.researcher` | = workhorse | backend for non-complex web-research prompts |
+| `classifier.url` | `http://127.0.0.1:8000/v1/systemone` | decision-model endpoint (System One protocol) |
+| `classifier.model` | `OpenJev-Flash-9B-MLX-4bit` | model ID the endpoint expects |
+| `classifier.key` | `""` | Bearer token; empty sends no auth header |
+| `classifier.timeoutMs` | `30000` | per-attempt timeout; timeouts are *not* retried |
+| `classifier.retries` | `1` | retries for transient HTTP failures (2 s backoff) |
+| `threshold` | `0.5` | route up when P(option) ≥ threshold |
+| `logFile` | `~/.pi/agent/auto-router.jsonl` | decision log; leading `~` expands |
+| `contextWindow` / `maxTokens` | 1M / 64K | shown before the first response |
+
+Design detail and the review/verification history: [doc/design.md](doc/design.md).
+Benchmark the classifier pairing yourself with [bench/bench-router.py](bench/bench-router.py).
+
+## Repository layout
+
+```
+extensions/auto-router.ts    # the virtual-model extension (deploy via symlink/settings)
+config.example.json          # copy to ~/.pi/agent/auto-router.json and edit
+doc/design.md                # design record and verification methodology
+bench/bench-router.py        # compare two decision models as this router's classifier
+bench/reference-results-*.json  # raw per-call data of the reference benchmark run
+bench/test-isSteering.mjs    # unit tests for steering detection
+scripts/check-doc-sync.py    # verify doc/design.md's embedded code matches the extension
+```
+
+Apache-2.0. No secrets, model IDs, or endpoints are committed — everything
+machine-specific lives in your local config file.

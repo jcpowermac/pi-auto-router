@@ -1,0 +1,383 @@
+# pi-auto-router — design record
+
+This file records how the router works, why, how it was verified, and the
+benchmark behind its default classifier model. The "Full file" block at the end
+must match `extensions/auto-router.ts` byte-for-byte; verify with
+`python3 scripts/check-doc-sync.py`.
+
+## Routing rules
+
+`route()` runs before every request made with the virtual model and returns a
+physical model plus a thinking level.
+
+| Request | Route | Why |
+|---|---|---|
+| `direct` (compaction summaries, `streamSimple`) | workhorse | needs fidelity, not a router guess; a bad compaction silently loses context |
+| `continuation` / `retry` | the model already answering (or that failed) | switching mid-turn discards prompt caches and thinking signatures |
+| steering mid-turn | the turn's stored decision | a second classification costs latency and the turn already has context |
+| new user message | classifier verdict: complex → strong, web-research-and-not-complex → researcher, else workhorse | the classifier predicts work type better than the user's last level choice |
+| classifier unavailable | thinking-level map (`low`/`medium` → workhorse, `high`/`max` → strong) | routing must never fail a turn |
+
+Selected level `high`/`max` (and `xhigh` for providers using it) always forces the
+strong model — Ctrl+P remains a deliberate escalation. A prompt classified both
+complex and web-research goes to the strong model, not the researcher.
+
+## State model
+
+`route()` returns `{model, thinkingLevel, state}`. The state is
+`{pComplex, pResearch, model, source}` for the current turn. Pi stores any returned
+object as new state before the request is sent, so each branch must return the
+existing state (`state ?? request.state` in `routeTo`) unless it deliberately
+replaces it. State follows the session branch and survives compaction.
+
+Steering detection (`isSteering`): scanning backwards, skip the newest user
+message; if another user message appears before any assistant reply, the previous
+turn never finished — this is steering. Six message-shape cases are unit-tested in
+`bench/test-isSteering.mjs`, which extracts the function from the deployed file so
+the test cannot drift. The first implementation misdetected a fresh message after a
+completed turn as steering; the unit tests caught it before release.
+
+## Classifier protocol
+
+The classifier answers TypeSafe-System-One-style questions
+(`POST {url}` with `{model, state, instructions, questions}`) in a single forward
+pass — no tokens are generated, so answer latency is prompt-prefill-bound. One
+call answers both questions (complexity, research) with probabilities; the router
+routes on `P ≥ threshold` (default 0.5, deliberately untuned — the decision log
+exists to tune it with real traffic).
+
+Failure semantics, verified on the reference machine:
+
+- connection error, abort, or `timeoutMs` timeout: **no retry**, immediate
+  fallback (do not hammer a stuck server; the turn must not hang)
+- transient HTTP failure (e.g. a 5xx while the model cold-loads): one retry
+  after 2 s, then fallback
+- malformed success body: one retry, then fallback
+- a warm oMLX classifier answers in ~0.5–3 s; a cold wake after idle can take
+  ~10–25 s once, absorbed by the default 30 s timeout
+
+`classifyTurn` cannot throw and always terminates; `routeTo` degrades to the
+workhorse instead of throwing when a configured model id is missing from the
+catalog. Nothing inside `route()` throws on classifier or catalog problems.
+
+## Verification methodology (applied on the reference machine, 2026-12-11)
+
+1. **Unit**: `node bench/test-isSteering.mjs` — 6/6 message shapes green.
+2. **Typecheck**: `tsc --strict --noEmit` against the pi types — clean (a
+   reviewed-by-four-models pass found a state/thinkingLevel parameter mix-up that
+   was a literal type error; the typecheck is part of every change since).
+3. **Dispatch integration**: `pi -p --no-session --mode json`, reading the
+   dispatched model from the assistant `message_start` event:
+   trivial prompt at `:low` → workhorse; race-condition refactor prompt at
+   `:low` → strong (only the classifier could route up); web-research prompt at
+   `:low` → researcher; trivial prompt at `:high` → strong (escalation overrides
+   a `standard` classification).
+4. **Sticky path**: a turn containing one successful tool call produced two
+   assistant requests on the same backend, state intact.
+5. **Fallback**: classifier server stopped — complex prompt at `:low` routed to
+   the workhorse via the level map with `source: "fallback"` logged, no
+   user-visible error; server restarted — the same prompt routed to strong
+   again through the classifier.
+6. **Log**: every decision appends one JSONL line (`source`, routed model, both
+   probabilities, prompt length — never prompt text).
+
+## Classifier benchmark (reference run)
+
+`bench/bench-router.py` runs the exact questions the router asks, through the
+exact HTTP call, across ten varied prompts covering trivial/standard/complex/
+research work and three repetitions per model. Reference results
+(Apple M4 Pro, 48 GB, oMLX, 2026-12-11) are committed in
+`bench/reference-results-2026-12-11-m4pro.json`:
+
+| Model | mean | median | notes |
+|---|---|---|---|
+| `OpenJev-1.1-MLX` (27B, 8-bit) | 1891 ms | 1790 ms | |
+| `OpenJev-Flash-9B-MLX-4bit` | 831 ms | 527 ms | max 8944 ms = cold load |
+
+- routing decisions (threshold 0.5): **0 disagreements on 10/10 prompts**
+- mean \|ΔP(complex)\| 0.069, mean \|ΔP(research)\| 0.057
+- both models perfectly stable rep-to-rep
+
+Decision: the 4-bit 9B is the default (`classifier.model`) — identical routing at
+~⅓ latency and ~⅙ RAM. The 27B answers are only more confident on borderline
+prompts (p 0.93 vs 0.80 against a 0.5 threshold), which does not change decisions.
+Re-run the benchmark whenever a new openjev release lands, or if the decision log
+shows borderline (0.4–0.6) probabilities piling up.
+
+## Full file
+
+```typescript
+/**
+ * pi-auto-router - one selectable virtual model, routed per request.
+ *
+ * Registers `<provider>/auto` as a virtual model for the Pi coding agent.
+ * Backend choice per request:
+ *
+ *   direct (compaction, streamSimple) -> the workhorse model, always
+ *   continuations/retries             -> sticky: the model already answering this turn
+ *   steering mid-turn                 -> reuse the turn's stored decision
+ *   new user message                  -> a local Jev-style decision model (openjev)
+ *                                          rates the work:
+ *                                            web research + standard    -> researcher
+ *                                            `complex` or high/max level -> strong
+ *                                            `standard` otherwise        -> workhorse
+ *   classifier unavailable            -> falls back to the thinking-level map
+ *
+ * The classifier speaks the TypeSafe System One protocol (`/v1/systemone`),
+ * served by oMLX on macOS or llama.cpp >= 0.6.0 on Linux (see README).
+ * Everything machine-specific lives in ~/.pi/agent/auto-router.json — never
+ * in this repo. Without a config file the extension registers nothing and Pi
+ * runs unchanged.
+ */
+
+import { appendFile, mkdir } from "node:fs/promises";
+import { readFileSync as readSync } from "node:fs";
+import { dirname } from "node:path";
+import * as os from "node:os";
+import type { Message } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext, ModelRoute, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
+
+const CONFIG_PATH = os.homedir() + "/.pi/agent/auto-router.json";
+
+/** Expand a leading ~ to the home directory, like a shell would. */
+function expandHome(path: string): string {
+	return path.startsWith("~") ? os.homedir() + path.slice(1) : path;
+}
+
+interface Config {
+	/** Provider under which the virtual model is listed, e.g. your gateway provider. */
+	provider: string;
+	/** Full "provider/model-id" strings for the three routing tiers. */
+	models: { workhorse: string; strong: string; researcher: string };
+	classifier: { url: string; model: string; key: string; timeoutMs: number; retries: number };
+	/** Route up when P(option) is at least this. */
+	threshold: number;
+	logFile: string;
+	contextWindow: number;
+	maxTokens: number;
+}
+
+/** Read ~/.pi/agent/auto-router.json over code defaults. Null when unusable. */
+function loadConfig(): Config | null {
+	let raw: string;
+	try {
+		raw = readSync(CONFIG_PATH, "utf8");
+	} catch {
+		console.warn(`pi-auto-router: no config at ${CONFIG_PATH} — copy config.example.json there. The virtual model is not registered.`);
+		return null;
+	}
+	let parsed: Record<string, unknown>;
+	try {
+		parsed = JSON.parse(raw);
+	} catch (error) {
+		console.warn(`pi-auto-router: ${CONFIG_PATH} is not valid JSON (${String(error)}) — the virtual model is not registered.`);
+		return null;
+	}
+	const provider = typeof parsed.provider === "string" ? parsed.provider : "";
+	const models = (parsed.models ?? {}) as Record<string, unknown>;
+	const classifier = (parsed.classifier ?? {}) as Record<string, unknown>;
+	const workhorse = typeof models.workhorse === "string" ? models.workhorse : "";
+	const strong = typeof models.strong === "string" ? models.strong : "";
+	if (!provider || !workhorse || !strong) {
+		console.warn(`pi-auto-router: ${CONFIG_PATH} needs non-empty provider, models.workhorse and models.strong — the virtual model is not registered.`);
+		return null;
+	}
+	return {
+		provider,
+		models: {
+			workhorse,
+			strong,
+			researcher: typeof models.researcher === "string" ? models.researcher : workhorse,
+		},
+		classifier: {
+			url: typeof classifier.url === "string" ? classifier.url : "http://127.0.0.1:8000/v1/systemone",
+			model: typeof classifier.model === "string" ? classifier.model : "OpenJev-Flash-9B-MLX-4bit",
+			key: typeof classifier.key === "string" ? classifier.key : "",
+			timeoutMs: typeof classifier.timeoutMs === "number" ? classifier.timeoutMs : 30_000,
+			retries: typeof classifier.retries === "number" ? classifier.retries : 1,
+		},
+		threshold: typeof parsed.threshold === "number" ? parsed.threshold : 0.5,
+		logFile: typeof parsed.logFile === "string" ? expandHome(parsed.logFile) : os.homedir() + "/.pi/agent/auto-router.jsonl",
+		contextWindow: typeof parsed.contextWindow === "number" ? parsed.contextWindow : 1_000_000,
+		maxTokens: typeof parsed.maxTokens === "number" ? parsed.maxTokens : 65_536,
+	};
+}
+
+const CONFIG = loadConfig();
+
+/** Router state: the current turn's classification and the backend it chose. */
+interface RouterState {
+	pComplex: number | null;
+	pResearch: number | null;
+	model: string;
+	source: "classifier" | "state" | "fallback";
+}
+type RouterRequest = ModelRouteRequest<RouterState>;
+
+function lastUserText(messages: readonly Message[]): string {
+	const content = messages.filter((message) => message.role === "user").at(-1)?.content ?? "";
+	if (typeof content === "string") return content;
+	return content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+}
+
+/** Steering when another user message is more recent than the last assistant reply. */
+function isSteering(messages: readonly Message[]): boolean {
+	let skippedLatest = false;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const role = messages[i].role;
+		if (role === "user") {
+			if (!skippedLatest) {
+				skippedLatest = true;
+				continue;
+			}
+			return true; // a second, older user message: the turn never finished
+		}
+		if (role === "assistant") return false;
+	}
+	return false;
+}
+
+/** Append one decision line. Fire-and-forget: logging must never fail a turn. */
+function log(entry: Record<string, unknown>): void {
+	const line = JSON.stringify({ ts: new Date().toISOString(), ...entry }) + "\n";
+	mkdir(dirname(CONFIG!.logFile), { recursive: true })
+		.then(() => appendFile(CONFIG!.logFile, line))
+		.catch(() => {});
+}
+
+async function classifyOnce(prompt: string, signal: AbortSignal | undefined): Promise<Response> {
+	const cfg = CONFIG!.classifier;
+	const timeout = AbortSignal.timeout(cfg.timeoutMs);
+	return fetch(cfg.url, {
+		method: "POST",
+		signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+		headers: {
+			"Content-Type": "application/json",
+			...(cfg.key ? { Authorization: `Bearer ${cfg.key}` } : {}),
+		},
+		body: JSON.stringify({
+			model: cfg.model,
+			state: { prompt },
+			instructions: "You judge software engineering work requests.",
+			questions: {
+				complexity: {
+					type: "choice",
+					instructions: "How demanding is the software engineering work requested in `prompt`?",
+					criteria: {
+						standard: "Ordinary features, fixes, reviews, or questions",
+						complex: "Subtle design, cross-cutting changes, or hard debugging",
+					},
+				},
+				research: {
+					type: "choice",
+					instructions: "Does the work in `prompt` need web research?",
+					criteria: {
+						self_contained: "All needed information is in the prompt, the session, or the codebase",
+						web_research: "The work needs searching the web, external docs, or references outside the session",
+					},
+				},
+			},
+		}),
+	});
+}
+
+/** Classify the new user message: complexity plus web-research need. Null when unavailable. */
+async function classifyTurn(request: RouterRequest): Promise<{ pComplex: number; pResearch: number } | null> {
+	const prompt = lastUserText(request.messages).slice(0, 16_000);
+	if (!prompt) return null;
+	for (let attempt = 0; ; attempt++) {
+		try {
+			const response = await classifyOnce(prompt, request.signal);
+			if (response.ok) {
+				const body = (await response.json()) as {
+					answers?: {
+						complexity?: { probabilities?: { complex?: number } };
+						research?: { probabilities?: { web_research?: number } };
+					};
+				};
+				const pComplex = body.answers?.complexity?.probabilities?.complex;
+				const pResearch = body.answers?.research?.probabilities?.web_research;
+				if (pComplex !== undefined && pResearch !== undefined) return { pComplex, pResearch };
+			}
+		} catch {
+			return null; // abort or timeout: do not hammer a stuck server
+		}
+		if (attempt >= CONFIG!.classifier.retries) return null;
+		await new Promise((resolve) => setTimeout(resolve, 2_000));
+	}
+}
+
+function findModel(fullId: string): { provider: string; id: string } {
+	const slash = fullId.indexOf("/");
+	if (slash < 0) throw new Error(`pi-auto-router: model "${fullId}" must be "provider/model-id"`);
+	return { provider: fullId.slice(0, slash), id: fullId.slice(slash + 1) };
+}
+
+function routeTo(
+	request: RouterRequest,
+	ctx: ExtensionContext,
+	fullId: string,
+	state?: RouterState,
+	thinkingLevel: RouterRequest["thinkingLevel"] = request.thinkingLevel,
+): ModelRoute<RouterState> {
+	const target = findModel(fullId);
+	let model = ctx.modelRegistry.find(target.provider, target.id);
+	if (!model) {
+		// A missing catalog entry must not fail the turn; degrade to the workhorse.
+		const fallback = findModel(CONFIG!.models.workhorse);
+		model = ctx.modelRegistry.find(fallback.provider, fallback.id)!;
+		log({ reason: request.reason, source: "fallback", routed: CONFIG!.models.workhorse, note: `model ${fullId} not in catalog` });
+	}
+	// Return the state unchanged so it survives continuations; Pi stores returned objects only.
+	return { model, thinkingLevel, state: state ?? request.state };
+}
+
+export default function (pi: ExtensionAPI) {
+	if (!CONFIG) return; // unusable config is reported by loadConfig; register nothing
+	const BY_LEVEL: Record<string, string> = {
+		low: CONFIG.models.workhorse,
+		medium: CONFIG.models.workhorse,
+		high: CONFIG.models.strong,
+		max: CONFIG.models.strong,
+	};
+	pi.registerVirtualModel<RouterState>({
+		provider: CONFIG.provider,
+		id: "auto",
+		name: "Auto",
+		thinkingLevels: ["low", "medium", "high", "max"],
+		contextWindow: CONFIG.contextWindow,
+		maxTokens: CONFIG.maxTokens,
+		route: async function (request, ctx) {
+			if (request.reason === "direct") return routeTo(request, ctx, CONFIG.models.workhorse);
+			const sticky = request.failed ?? request.previous;
+			if (request.reason !== "user" && sticky) {
+				return routeTo(request, ctx, sticky.model.provider + "/" + sticky.model.id, request.state, sticky.thinkingLevel ?? request.thinkingLevel);
+			}
+			// Steering mid-turn: reuse the turn's stored decision instead of paying
+			// another classification. Falls through when no state exists yet.
+			if (isSteering(request.messages) && request.state?.model) {
+				log({ reason: request.reason, source: "state", routed: request.state.model, pComplex: request.state.pComplex, pResearch: request.state.pResearch });
+				return routeTo(request, ctx, request.state.model);
+			}
+			// New user message: the decision model judges the work. A selected
+			// high/max/xhigh level counts as a deliberate escalation and overrides `standard`.
+			const escalated = ["high", "max", "xhigh"].includes(request.thinkingLevel);
+			const verdict = await classifyTurn(request);
+			let model: string;
+			let source: RouterState["source"];
+			if (verdict === null) {
+				model = BY_LEVEL[request.thinkingLevel] ?? CONFIG.models.workhorse;
+				source = "fallback";
+			} else {
+				const complex = verdict.pComplex >= CONFIG.threshold || escalated;
+				const research = verdict.pResearch >= CONFIG.threshold && !complex;
+				model = research ? CONFIG.models.researcher : complex ? CONFIG.models.strong : CONFIG.models.workhorse;
+				source = "classifier";
+			}
+			const state: RouterState = { pComplex: verdict?.pComplex ?? null, pResearch: verdict?.pResearch ?? null, model, source };
+			log({ reason: request.reason, source, routed: model, escalated, pComplex: state.pComplex, pResearch: state.pResearch, promptChars: lastUserText(request.messages).length });
+			return routeTo(request, ctx, model, state);
+		},
+	});
+}
+```

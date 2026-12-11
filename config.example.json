@@ -1,0 +1,20 @@
+{
+	"$comment": "Copy to ~/.pi/agent/auto-router.json and edit. See README for every field. Nothing here is secret except classifier.key, and only if your classifier server requires auth.",
+	"provider": "anthropic",
+	"models": {
+		"workhorse": "anthropic/claude-haiku-4-5",
+		"strong": "anthropic/claude-sonnet-4-5",
+		"researcher": "anthropic/claude-sonnet-4-5"
+	},
+	"classifier": {
+		"url": "http://127.0.0.1:8000/v1/systemone",
+		"model": "OpenJev-Flash-9B-MLX-4bit",
+		"key": "",
+		"timeoutMs": 30000,
+		"retries": 1
+	},
+	"threshold": 0.5,
+	"logFile": "~/.pi/agent/auto-router.jsonl",
+	"contextWindow": 1000000,
+	"maxTokens": 65536
+}
