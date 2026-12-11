@@ -25,11 +25,20 @@ model.
 Everything else is reliability plumbing so a classifier problem never breaks a turn:
 
 - continuations and retries **stick** to the model already answering the turn
-  (keeps prompt caches and thinking signatures valid)
+  (keeps prompt caches and thinking signatures valid; subject to the turn-length
+  escalation below)
 - steering mid-turn reuses the stored routing decision, no second classification
 - compaction summaries (`direct`) always go to the workhorse
 - if the classifier is unreachable, down, or slow, the router falls back to a pure
   thinking-level map — the turn never fails because of routing
+- **endless-turn rescue**: a turn still running on the workhorse or researcher
+  after `escalateAfterRequests` model replies (default 10, `0` disables) switches
+  to the strong model for the rest of the turn — one mid-turn cache miss beats a
+  small model looping forever. The switch happens on the next request after the
+  count is reached, is visible in the decision log (`source: "state"` plus a
+  `turn hit N requests` note) and in pi's model display, and a new user message
+  resets the count. Auditor (judge) models are exempt: long turns are normal for
+  them.
 - every decision is logged to a local JSONL file for later tuning
 
 All machine-specific configuration (your provider, model IDs, classifier key) lives
@@ -137,6 +146,7 @@ may fail once right after boot or idle — rerun before concluding the config is
 | `classifier.key` | `""` | Bearer token; empty sends no auth header |
 | `classifier.timeoutMs` | `30000` | per-attempt timeout; timeouts are *not* retried |
 | `classifier.retries` | `1` | retries for transient HTTP failures (2 s backoff) |
+| `escalateAfterRequests` | `10` | promote a still-running workhorse/researcher turn to the strong model after this many model replies; `0` disables; auditor exempt |
 | `threshold` | `0.5` | route up when P(option) ≥ threshold |
 | `logFile` | `~/.pi/agent/auto-router.jsonl` | decision log; leading `~` expands |
 | `contextWindow` / `maxTokens` | 1M / 64K | shown before the first response; set `contextWindow` to the smallest window among your configured models |
@@ -156,7 +166,7 @@ missing from the catalog, requests degrade to the next configured tier and log
 
 ```bash
 npm run typecheck   # tsc --strict against your installed pi types
-npm test            # steering-detection unit tests
+npm test            # steering + classifyTurn/routing unit tests
 npm run check:doc   # doc/design.md's embedded code matches the extension
 ```
 
@@ -169,6 +179,7 @@ doc/design.md                # design record and verification methodology
 bench/bench-router.py        # compare two decision models as this router's classifier
 bench/reference-results-*.json  # raw per-call data of the reference benchmark run
 bench/test-isSteering.mjs    # unit tests for steering detection
+bench/test-classifyTurn.mjs   # stub-fetch routing tests: escalation, fallback, degrade chain
 scripts/check-doc-sync.py    # verify doc/design.md's embedded code matches the extension
 ```
 

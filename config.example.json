@@ -15,6 +15,7 @@
 		"retries": 1
 	},
 	"threshold": 0.5,
+	"escalateAfterRequests": 10,
 	"logFile": "~/.pi/agent/auto-router.jsonl",
 	"contextWindow": 200000,
 	"maxTokens": 65536

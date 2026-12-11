@@ -99,6 +99,49 @@ const { model: chained } = await registered.route(
 );
 eq("strong model missing degrades to the workhorse", chained.provider + "/" + chained.id, "testprov/workhorse-m");
 
+// --- turn-length escalation ---
+current = scenarios.fullThreeAnswers;
+const longTurn = [{ role: "user", content: "big task" }];
+for (let i = 0; i < 12; i++) { longTurn.push({ role: "assistant", content: "a" }, { role: "toolResult", content: "r" }); }
+const contRequest = (prev, msgs = longTurn) => ({
+	reason: "continuation", thinkingLevel: "low", messages: msgs, signal: undefined, state: { pComplex: 0.1, pResearch: 0.1, pJudgment: 0.1, model: "testprov/workhorse-m", source: "classifier" },
+	previous: prev,
+});
+let esc = await registered.route(contRequest({ model: { provider: "testprov", id: "workhorse-m" }, thinkingLevel: "low" }), { modelRegistry: registry });
+eq("long workhorse turn escalates to the strong model", esc.model.provider + "/" + esc.model.id, "testprov/strong-m");
+
+esc = await registered.route(contRequest({ model: { provider: "testprov", id: "auditor-m" }, thinkingLevel: "low" }), { modelRegistry: registry });
+eq("long auditor turn is exempt from escalation", esc.model.provider + "/" + esc.model.id, "testprov/auditor-m");
+
+const shortTurn = [{ role: "user", content: "small task" }, { role: "assistant", content: "a" }, { role: "toolResult", content: "r" }];
+esc = await registered.route(contRequest({ model: { provider: "testprov", id: "workhorse-m" }, thinkingLevel: "low" }, shortTurn), { modelRegistry: registry });
+eq("short workhorse turn stays sticky", esc.model.provider + "/" + esc.model.id, "testprov/workhorse-m");
+
+const nineAnswers = [{ role: "user", content: "task" }];
+for (let i = 0; i < 9; i++) { nineAnswers.push({ role: "assistant", content: "a" }, { role: "toolResult", content: "r" }); }
+esc = await registered.route(contRequest({ model: { provider: "testprov", id: "workhorse-m" }, thinkingLevel: "low" }, nineAnswers), { modelRegistry: registry });
+eq("9 answers stay sticky (default threshold 10)", esc.model.provider + "/" + esc.model.id, "testprov/workhorse-m");
+
+// Exactly-10 boundary (default threshold): the 10th reply still runs on the
+// small model; the NEXT request (count 10) escalates.
+current = scenarios.fullThreeAnswers;
+const tenAnswers = [{ role: "user", content: "task" }];
+for (let i = 0; i < 10; i++) { tenAnswers.push({ role: "assistant", content: "a" }, { role: "toolResult", content: "r" }); }
+esc = await registered.route(contRequest({ model: { provider: "testprov", id: "workhorse-m" }, thinkingLevel: "low" }, tenAnswers), { modelRegistry: registry });
+eq("exactly-10 answers escalate (boundary)", esc.model.provider + "/" + esc.model.id, "testprov/strong-m");
+
+// Steering after the flip keeps the turn on strong: the escalated state must
+// carry model=strong, and a steering request reusing it routes there.
+current = scenarios.fullThreeAnswers;
+const escResult = await registered.route(contRequest({ model: { provider: "testprov", id: "workhorse-m" }, thinkingLevel: "low" }, longTurn), { modelRegistry: registry });
+eq("escalation updates state.model", escResult.state.model, "testprov/strong-m");
+const steerResult = await registered.route({
+	reason: "user", thinkingLevel: "low",
+	messages: [{ role: "user", content: "task" }, { role: "assistant", content: "a" }, { role: "toolResult", content: "r" }, { role: "user", content: "try harder" }],
+	signal: undefined, state: escResult.state,
+}, { modelRegistry: registry });
+eq("steering after the flip stays on the strong model", steerResult.model.provider + "/" + steerResult.model.id, "testprov/strong-m");
+
 clearTimeout(timeline);
 rmSync(FAKE_HOME, { recursive: true, force: true });
 process.exit(failed ? 1 : 0);

@@ -13,7 +13,8 @@ physical model plus a thinking level.
 | Request | Route | Why |
 |---|---|---|
 | `direct` (compaction summaries, `streamSimple`) | workhorse | needs fidelity, not a router guess; a bad compaction silently loses context |
-| `continuation` / `retry` | the model already answering (or that failed) | switching mid-turn discards prompt caches and thinking signatures |
+| `continuation` / `retry` | the model already answering (or that failed); subject to `escalateAfterRequests` below | switching mid-turn discards prompt caches and thinking signatures |
+| continuation with ≥ `escalateAfterRequests` replies on workhorse/researcher | the strong model | a turn that keeps going on a small model is struggling; one cache miss beats an endless turn. Auditor turns are exempt (judge models legitimately take long turns); past the switch, sticky keeps the turn on the strong model |
 | steering mid-turn | the turn's stored decision | a second classification costs latency and the turn already has context |
 | new user message | classifier verdict: complex → strong, judgment-and-not-complex → auditor (when configured), web-research-and-not-complex → researcher, else workhorse | the classifier predicts work type better than the user's last level choice |
 | classifier unavailable | thinking-level map (`low`/`medium` → workhorse, `high`/`max`/`xhigh` → strong) | routing must never fail a turn |
@@ -30,6 +31,26 @@ When a configured model is missing from the catalog (a model can leave a
 gateway), `routeTo` walks the configured tiers — workhorse, strong, researcher,
 then auditor — and only throws when *all* are gone, which is the single
 deliberate throw inside `route()`.
+
+### Turn-length escalation
+
+`escalateAfterRequests` (default 10, `0` disables) counts the model replies since
+the last user message — recomputed from `messages` on every request, so it needs
+no stored counter, survives restarts and compaction, and cannot drift. When a
+workhorse- or researcher-routed turn reaches the count, the router switches the
+whole rest of the turn to the strong model. The signal is deliberately blunt:
+an agent turn that keeps making requests on the smaller model is looping,
+re-editing, or failing repeatedly. The cost is one mid-turn prompt-cache miss;
+the alternative is an endless turn on an underpowered model. Auditor turns are
+exempt because judgment work legitimately runs long. The count resets
+whenever a new user message starts a turn, and the switch is recorded in the
+decision log (`source: "state"` with a `turn hit N requests` note) plus the
+routed-model display. After the switch the state carries the strong model, so
+steering messages keep the turn there; this is pinned by unit test. Verified live with the
+threshold lowered to 4: a forced six-request tool turn ran four requests on the
+workhorse and flipped to the strong model at request five; unit cases pin the
+boundary, the exemption, and stickiness below the threshold
+(`bench/test-classifyTurn.mjs`).
 
 ## State model
 
@@ -77,7 +98,7 @@ catalog. Nothing inside `route()` throws on classifier or catalog problems.
 
 ## Verification methodology (applied on the reference machine, 2026-12-11)
 
-1. **Unit**: `node bench/test-isSteering.mjs` — 6/6 message shapes green.
+1. **Unit**: `node bench/test-isSteering.mjs` — 7/7 message shapes green.
 2. **Typecheck**: `tsc --strict --noEmit` against the pi types — clean (a
    reviewed-by-four-models pass found a state/thinkingLevel parameter mix-up that
    was a literal type error; the typecheck is part of every change since).
@@ -152,6 +173,9 @@ shows borderline (0.4–0.6) probabilities piling up.
  *
  *   direct (compaction, streamSimple) -> the workhorse model, always
  *   continuations/retries             -> sticky: the model already answering this turn
+ *                                        (a workhorse/researcher turn dragging on
+ *                                        past escalateAfterRequests replies -> the
+ *                                        strong model for the rest of the turn)
  *   steering mid-turn                 -> reuse the turn's stored decision
  *   new user message                  -> a local Jev-style decision model (openjev)
  *                                          rates the work:
@@ -197,6 +221,9 @@ interface Config {
 	classifier: { url: string; model: string; key: string; timeoutMs: number; retries: number };
 	/** Route up when P(option) is at least this. */
 	threshold: number;
+	/** Promote a long-running turn to the strong model after this many model
+	 * answers since the last user message. 0 disables. */
+	escalateAfterRequests: number;
 	logFile: string;
 	contextWindow: number;
 	maxTokens: number;
@@ -255,6 +282,7 @@ function loadConfig(): Config | null {
 			retries: numberOr(classifier.retries, 1, 0, 5),
 		},
 		threshold: numberOr(parsedObject.threshold, 0.5, 0, 1),
+		escalateAfterRequests: numberOr(parsedObject.escalateAfterRequests, 10, 0, 100),
 		logFile: typeof parsedObject.logFile === "string" ? expandHome(parsedObject.logFile) : os.homedir() + "/.pi/agent/auto-router.jsonl",
 		contextWindow: Math.max(1, numberOr(parsedObject.contextWindow, 1_000_000, 1, 100_000_000)),
 		maxTokens: Math.max(1, numberOr(parsedObject.maxTokens, 65_536, 1, 10_000_000)),
@@ -303,6 +331,23 @@ function isSteering(messages: readonly Message[]): boolean {
 		if (role === "assistant") return false;
 	}
 	return false;
+}
+
+/** Model answers since the last user message — one per request this turn. A
+ * long-running turn on a small model is the struggle signal for escalation. */
+function answersThisTurn(messages: readonly Message[]): number {
+	let lastUser = -1;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (messages[i].role === "user") {
+			lastUser = i;
+			break;
+		}
+	}
+	let count = 0;
+	for (let i = lastUser + 1; i < messages.length; i++) {
+		if (messages[i].role === "assistant") count++;
+	}
+	return count;
 }
 
 /** Append one decision line. Fire-and-forget: logging must never fail a turn. */
@@ -469,7 +514,30 @@ export default function (pi: ExtensionAPI) {
 			if (request.reason === "direct") return routeTo(request, ctx, CONFIG.models.workhorse);
 			const sticky = request.failed ?? request.previous;
 			if (request.reason !== "user" && sticky) {
-				return routeTo(request, ctx, sticky.model.provider + "/" + sticky.model.id, request.state, sticky.thinkingLevel ?? request.thinkingLevel);
+				// Turn-length escalation: a workhorse/researcher turn that keeps
+				// going is struggling (loops, repeated re-edits, failing retries).
+				// The strong model finishes it — one mid-turn cache miss beats an
+				// endless turn. Judge models (auditor) are exempt: long turns are
+				// normal for them. Past the switch, sticky keeps the turn on strong.
+				const stickyFull = sticky.model.provider + "/" + sticky.model.id;
+				const canEscalate = stickyFull !== CONFIG.models.strong && stickyFull !== CONFIG.models.auditor;
+				if (
+					CONFIG.escalateAfterRequests > 0 &&
+					canEscalate &&
+					answersThisTurn(request.messages) >= CONFIG.escalateAfterRequests
+				) {
+					log({
+						reason: request.reason,
+						source: "state",
+						routed: CONFIG.models.strong,
+						note: `turn hit ${answersThisTurn(request.messages)} requests on ${stickyFull}; escalating (escalateAfterRequests=${CONFIG.escalateAfterRequests})`,
+					});
+					// Carry the switch into state: a steering message after the flip
+					// reuses state.model and must stay on the strong model.
+					const escalatedState = request.state ? { ...request.state, model: CONFIG.models.strong } : request.state;
+					return routeTo(request, ctx, CONFIG.models.strong, escalatedState, sticky.thinkingLevel ?? request.thinkingLevel);
+				}
+				return routeTo(request, ctx, stickyFull, request.state, sticky.thinkingLevel ?? request.thinkingLevel);
 			}
 			// Steering mid-turn: reuse the turn's stored decision instead of paying
 			// another classification. Falls through when no state exists yet.

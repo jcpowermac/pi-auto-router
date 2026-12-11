@@ -6,6 +6,9 @@
  *
  *   direct (compaction, streamSimple) -> the workhorse model, always
  *   continuations/retries             -> sticky: the model already answering this turn
+ *                                        (a workhorse/researcher turn dragging on
+ *                                        past escalateAfterRequests replies -> the
+ *                                        strong model for the rest of the turn)
  *   steering mid-turn                 -> reuse the turn's stored decision
  *   new user message                  -> a local Jev-style decision model (openjev)
  *                                          rates the work:
@@ -51,6 +54,9 @@ interface Config {
 	classifier: { url: string; model: string; key: string; timeoutMs: number; retries: number };
 	/** Route up when P(option) is at least this. */
 	threshold: number;
+	/** Promote a long-running turn to the strong model after this many model
+	 * answers since the last user message. 0 disables. */
+	escalateAfterRequests: number;
 	logFile: string;
 	contextWindow: number;
 	maxTokens: number;
@@ -109,6 +115,7 @@ function loadConfig(): Config | null {
 			retries: numberOr(classifier.retries, 1, 0, 5),
 		},
 		threshold: numberOr(parsedObject.threshold, 0.5, 0, 1),
+		escalateAfterRequests: numberOr(parsedObject.escalateAfterRequests, 10, 0, 100),
 		logFile: typeof parsedObject.logFile === "string" ? expandHome(parsedObject.logFile) : os.homedir() + "/.pi/agent/auto-router.jsonl",
 		contextWindow: Math.max(1, numberOr(parsedObject.contextWindow, 1_000_000, 1, 100_000_000)),
 		maxTokens: Math.max(1, numberOr(parsedObject.maxTokens, 65_536, 1, 10_000_000)),
@@ -157,6 +164,23 @@ function isSteering(messages: readonly Message[]): boolean {
 		if (role === "assistant") return false;
 	}
 	return false;
+}
+
+/** Model answers since the last user message — one per request this turn. A
+ * long-running turn on a small model is the struggle signal for escalation. */
+function answersThisTurn(messages: readonly Message[]): number {
+	let lastUser = -1;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (messages[i].role === "user") {
+			lastUser = i;
+			break;
+		}
+	}
+	let count = 0;
+	for (let i = lastUser + 1; i < messages.length; i++) {
+		if (messages[i].role === "assistant") count++;
+	}
+	return count;
 }
 
 /** Append one decision line. Fire-and-forget: logging must never fail a turn. */
@@ -323,7 +347,30 @@ export default function (pi: ExtensionAPI) {
 			if (request.reason === "direct") return routeTo(request, ctx, CONFIG.models.workhorse);
 			const sticky = request.failed ?? request.previous;
 			if (request.reason !== "user" && sticky) {
-				return routeTo(request, ctx, sticky.model.provider + "/" + sticky.model.id, request.state, sticky.thinkingLevel ?? request.thinkingLevel);
+				// Turn-length escalation: a workhorse/researcher turn that keeps
+				// going is struggling (loops, repeated re-edits, failing retries).
+				// The strong model finishes it — one mid-turn cache miss beats an
+				// endless turn. Judge models (auditor) are exempt: long turns are
+				// normal for them. Past the switch, sticky keeps the turn on strong.
+				const stickyFull = sticky.model.provider + "/" + sticky.model.id;
+				const canEscalate = stickyFull !== CONFIG.models.strong && stickyFull !== CONFIG.models.auditor;
+				if (
+					CONFIG.escalateAfterRequests > 0 &&
+					canEscalate &&
+					answersThisTurn(request.messages) >= CONFIG.escalateAfterRequests
+				) {
+					log({
+						reason: request.reason,
+						source: "state",
+						routed: CONFIG.models.strong,
+						note: `turn hit ${answersThisTurn(request.messages)} requests on ${stickyFull}; escalating (escalateAfterRequests=${CONFIG.escalateAfterRequests})`,
+					});
+					// Carry the switch into state: a steering message after the flip
+					// reuses state.model and must stay on the strong model.
+					const escalatedState = request.state ? { ...request.state, model: CONFIG.models.strong } : request.state;
+					return routeTo(request, ctx, CONFIG.models.strong, escalatedState, sticky.thinkingLevel ?? request.thinkingLevel);
+				}
+				return routeTo(request, ctx, stickyFull, request.state, sticky.thinkingLevel ?? request.thinkingLevel);
 			}
 			// Steering mid-turn: reuse the turn's stored decision instead of paying
 			// another classification. Falls through when no state exists yet.
