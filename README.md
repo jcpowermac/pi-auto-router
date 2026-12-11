@@ -10,7 +10,8 @@ on macOS or [llama.cpp](https://llama.app) ≥ 0.6.0 on Linux, on your own machi
 - demanding work → your **strong** model
 - web-research work → your **researcher** model
 - everything else → your **workhorse** model
-- thinking level `high`/`max` always forces the strong model (Ctrl+P stays a manual escalation)
+- thinking level `high`/`max` (and `xhigh`, where providers use it) always forces the strong model —
+  Ctrl+P stays a manual escalation, even when the classifier is down
 
 Everything else is reliability plumbing so a classifier problem never breaks a turn:
 
@@ -106,7 +107,8 @@ pi -p --no-session --mode json --model '<your-provider>/auto:low' 'Reply with ex
 tail ~/.pi/agent/auto-router.jsonl           # source, routed model, probabilities
 ```
 
-`"source": "fallback"` means the classifier was unreachable. A **cold** classifier
+`"source": "fallback"` means the classifier was unreachable **or a configured model was
+missing from the catalog** (the entry also says which). A **cold** classifier
 may fail once right after boot or idle — rerun before concluding the config is wrong.
 
 ### How it decides — configuration reference
@@ -124,10 +126,16 @@ may fail once right after boot or idle — rerun before concluding the config is
 | `classifier.retries` | `1` | retries for transient HTTP failures (2 s backoff) |
 | `threshold` | `0.5` | route up when P(option) ≥ threshold |
 | `logFile` | `~/.pi/agent/auto-router.jsonl` | decision log; leading `~` expands |
-| `contextWindow` / `maxTokens` | 1M / 64K | shown before the first response |
+| `contextWindow` / `maxTokens` | 1M / 64K | shown before the first response; set `contextWindow` to the smallest window among your three models |
 
-Design detail and the review/verification history: [doc/design.md](doc/design.md).
+Design detail and the verification methodology: [doc/design.md](doc/design.md).
 Benchmark the classifier pairing yourself with [bench/bench-router.py](bench/bench-router.py).
+
+```bash
+npm run typecheck   # tsc --strict against your installed pi types
+npm test            # steering-detection unit tests
+npm run check:doc   # doc/design.md's embedded code matches the extension
+```
 
 ## Repository layout
 

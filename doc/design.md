@@ -16,7 +16,7 @@ physical model plus a thinking level.
 | `continuation` / `retry` | the model already answering (or that failed) | switching mid-turn discards prompt caches and thinking signatures |
 | steering mid-turn | the turn's stored decision | a second classification costs latency and the turn already has context |
 | new user message | classifier verdict: complex → strong, web-research-and-not-complex → researcher, else workhorse | the classifier predicts work type better than the user's last level choice |
-| classifier unavailable | thinking-level map (`low`/`medium` → workhorse, `high`/`max` → strong) | routing must never fail a turn |
+| classifier unavailable | thinking-level map (`low`/`medium` → workhorse, `high`/`max`/`xhigh` → strong) | routing must never fail a turn |
 
 Selected level `high`/`max` (and `xhigh` for providers using it) always forces the
 strong model — Ctrl+P remains a deliberate escalation. A prompt classified both
@@ -31,8 +31,9 @@ existing state (`state ?? request.state` in `routeTo`) unless it deliberately
 replaces it. State follows the session branch and survives compaction.
 
 Steering detection (`isSteering`): scanning backwards, skip the newest user
-message; if another user message appears before any assistant reply, the previous
-turn never finished — this is steering. Six message-shape cases are unit-tested in
+message; if another user message or a tool result appears before any assistant
+reply, the previous turn never finished (or a tool loop is underway) — this is
+steering. Seven message-shape cases are unit-tested in
 `bench/test-isSteering.mjs`, which extracts the function from the deployed file so
 the test cannot drift. The first implementation misdetected a fresh message after a
 completed turn as steering; the unit tests caught it before release.
@@ -52,7 +53,8 @@ Failure semantics, verified on the reference machine:
   fallback (do not hammer a stuck server; the turn must not hang)
 - transient HTTP failure (e.g. a 5xx while the model cold-loads): one retry
   after 2 s, then fallback
-- malformed success body: one retry, then fallback
+- unparseable success body: immediate fallback; well-formed JSON with missing
+  probabilities: one retry, then fallback
 - a warm oMLX classifier answers in ~0.5–3 s; a cold wake after idle can take
   ~10–25 s once, absorbed by the default 30 s timeout
 
@@ -79,7 +81,20 @@ catalog. Nothing inside `route()` throws on classifier or catalog problems.
    user-visible error; server restarted — the same prompt routed to strong
    again through the classifier.
 6. **Log**: every decision appends one JSONL line (`source`, routed model, both
-   probabilities, prompt length — never prompt text).
+   probabilities, prompt length — metadata only, never prompt text).
+
+### Reproduce this record
+
+```bash
+npm run typecheck                       # tsc --strict clean
+node bench/test-isSteering.mjs          # unit tests, 7/7 message shapes
+python3 scripts/check-doc-sync.py       # embedded block matches the file
+pi -p --no-session --mode json --model '<provider>/auto:low' 'Reply with exactly: ok'
+```
+
+The dispatch, sticky-turn, and stopped-server fallback runs read the
+`message_start` events and the decision log exactly as described above; they
+are reproducible on any machine with the config in place.
 
 ## Classifier benchmark (reference run)
 
@@ -99,7 +114,7 @@ research work and three repetitions per model. Reference results
 - both models perfectly stable rep-to-rep
 
 Decision: the 4-bit 9B is the default (`classifier.model`) — identical routing at
-~⅓ latency and ~⅙ RAM. The 27B answers are only more confident on borderline
+~⅓ the median latency and ~⅙ the RAM. The 27B answers are only more confident on borderline
 prompts (p 0.93 vs 0.80 against a 0.5 threshold), which does not change decisions.
 Re-run the benchmark whenever a new openjev release lands, or if the decision log
 shows borderline (0.4–0.6) probabilities piling up.
@@ -166,40 +181,52 @@ function loadConfig(): Config | null {
 		console.warn(`pi-auto-router: no config at ${CONFIG_PATH} — copy config.example.json there. The virtual model is not registered.`);
 		return null;
 	}
-	let parsed: Record<string, unknown>;
+	let parsed: unknown;
 	try {
 		parsed = JSON.parse(raw);
 	} catch (error) {
 		console.warn(`pi-auto-router: ${CONFIG_PATH} is not valid JSON (${String(error)}) — the virtual model is not registered.`);
 		return null;
 	}
-	const provider = typeof parsed.provider === "string" ? parsed.provider : "";
-	const models = (parsed.models ?? {}) as Record<string, unknown>;
-	const classifier = (parsed.classifier ?? {}) as Record<string, unknown>;
+	if (typeof parsed !== "object" || parsed === null) {
+		console.warn(`pi-auto-router: ${CONFIG_PATH} must contain a JSON object — the virtual model is not registered.`);
+		return null;
+	}
+	const parsedObject = parsed as Record<string, unknown>;
+	const provider = typeof parsedObject.provider === "string" ? parsedObject.provider : "";
+	const models = (parsedObject.models ?? {}) as Record<string, unknown>;
+	const classifier = (parsedObject.classifier ?? {}) as Record<string, unknown>;
 	const workhorse = typeof models.workhorse === "string" ? models.workhorse : "";
 	const strong = typeof models.strong === "string" ? models.strong : "";
+	const researcher = typeof models.researcher === "string" ? models.researcher : workhorse;
+	// findModel splits at the first "/", so a config id without one would make
+	// every request throw. Validate the shape here, once, at the trust boundary.
+	for (const id of [workhorse, strong, researcher]) {
+		if (!id.includes("/")) {
+			console.warn(`pi-auto-router: model ids in ${CONFIG_PATH} must be "provider/model-id" (got "${id}") — the virtual model is not registered.`);
+			return null;
+		}
+	}
 	if (!provider || !workhorse || !strong) {
 		console.warn(`pi-auto-router: ${CONFIG_PATH} needs non-empty provider, models.workhorse and models.strong — the virtual model is not registered.`);
 		return null;
 	}
+	const numberOr = (value: unknown, fallback: number, min: number, max: number): number =>
+		typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
 	return {
 		provider,
-		models: {
-			workhorse,
-			strong,
-			researcher: typeof models.researcher === "string" ? models.researcher : workhorse,
-		},
+		models: { workhorse, strong, researcher },
 		classifier: {
 			url: typeof classifier.url === "string" ? classifier.url : "http://127.0.0.1:8000/v1/systemone",
 			model: typeof classifier.model === "string" ? classifier.model : "OpenJev-Flash-9B-MLX-4bit",
 			key: typeof classifier.key === "string" ? classifier.key : "",
-			timeoutMs: typeof classifier.timeoutMs === "number" ? classifier.timeoutMs : 30_000,
-			retries: typeof classifier.retries === "number" ? classifier.retries : 1,
+			timeoutMs: Math.max(1_000, numberOr(classifier.timeoutMs, 30_000, 1_000, 600_000)),
+			retries: numberOr(classifier.retries, 1, 0, 5),
 		},
-		threshold: typeof parsed.threshold === "number" ? parsed.threshold : 0.5,
-		logFile: typeof parsed.logFile === "string" ? expandHome(parsed.logFile) : os.homedir() + "/.pi/agent/auto-router.jsonl",
-		contextWindow: typeof parsed.contextWindow === "number" ? parsed.contextWindow : 1_000_000,
-		maxTokens: typeof parsed.maxTokens === "number" ? parsed.maxTokens : 65_536,
+		threshold: numberOr(parsedObject.threshold, 0.5, 0, 1),
+		logFile: typeof parsedObject.logFile === "string" ? expandHome(parsedObject.logFile) : os.homedir() + "/.pi/agent/auto-router.jsonl",
+		contextWindow: Math.max(1, numberOr(parsedObject.contextWindow, 1_000_000, 1, 100_000_000)),
+		maxTokens: Math.max(1, numberOr(parsedObject.maxTokens, 65_536, 1, 10_000_000)),
 	};
 }
 
@@ -232,6 +259,7 @@ function isSteering(messages: readonly Message[]): boolean {
 			}
 			return true; // a second, older user message: the turn never finished
 		}
+		if (role === "toolResult") return true; // a tool loop was underway: steering, not a fresh turn
 		if (role === "assistant") return false;
 	}
 	return false;
@@ -288,6 +316,8 @@ async function classifyTurn(request: RouterRequest): Promise<{ pComplex: number;
 	for (let attempt = 0; ; attempt++) {
 		try {
 			const response = await classifyOnce(prompt, request.signal);
+			// Retry only transient failures; a 400/401/404 will not heal in 2 s.
+			if (!response.ok && response.status !== 429 && response.status < 500) return null;
 			if (response.ok) {
 				const body = (await response.json()) as {
 					answers?: {
@@ -325,8 +355,14 @@ function routeTo(
 	if (!model) {
 		// A missing catalog entry must not fail the turn; degrade to the workhorse.
 		const fallback = findModel(CONFIG!.models.workhorse);
-		model = ctx.modelRegistry.find(fallback.provider, fallback.id)!;
+		model = ctx.modelRegistry.find(fallback.provider, fallback.id);
+		if (!model) {
+			// Even the workhorse is gone: there is no honest route left. This is the
+			// single deliberate throw inside route() (documented in doc/design.md).
+			throw new Error(`pi-auto-router: neither "${fullId}" nor the workhorse is in the catalog`);
+		}
 		log({ reason: request.reason, source: "fallback", routed: CONFIG!.models.workhorse, note: `model ${fullId} not in catalog` });
+		console.warn(`pi-auto-router: model ${fullId} not in catalog; routing to the workhorse.`);
 	}
 	// Return the state unchanged so it survives continuations; Pi stores returned objects only.
 	return { model, thinkingLevel, state: state ?? request.state };
@@ -339,6 +375,7 @@ export default function (pi: ExtensionAPI) {
 		medium: CONFIG.models.workhorse,
 		high: CONFIG.models.strong,
 		max: CONFIG.models.strong,
+		xhigh: CONFIG.models.strong,
 	};
 	pi.registerVirtualModel<RouterState>({
 		provider: CONFIG.provider,

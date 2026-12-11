@@ -16,7 +16,7 @@ threshold with the router's gating (complex beats research), mean |dP|.
 
 Reference run (Apple M4 Pro, 48 GB, oMLX, 2026-12-11): see doc/design.md and
 bench/reference-results-2026-12-11-m4pro.json — the 4-bit 9B matched the 27B on
-all 10 routing decisions at ~1/3 the latency.
+all 10 routing decisions at ~1/3 the median latency.
 """
 import argparse
 import json
@@ -109,7 +109,8 @@ for model in MODELS:
             results.setdefault(model, []).append({"i": i, "rep": rep, **r})
         print(f"  {model}: rep {rep + 1}/{REPS} done", flush=True)
 
-json.dump(results, open("bench-results.json", "w"), indent=1)
+with open("bench-results.json", "w") as f:
+    json.dump(results, f, indent=1)
 print("\nWrote bench-results.json\n")
 
 BIG, SMALL = MODELS

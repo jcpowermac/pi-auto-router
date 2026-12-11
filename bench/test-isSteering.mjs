@@ -38,5 +38,6 @@ eq(true, [s(), u(), t(), u()], "steering mid-turn (no reply since last user mess
 eq(true, [s(), u(), u()], "two user messages without an assistant reply is steering");
 eq(true, [s(), u(), t(), s(), u()], "steering with system noise in between");
 eq(false, [s(), u(), t(), a(), u()], "message after a completed tool-loop turn is fresh");
+eq(true, [s(), u(), a(), t(), u()], "steering while a tool loop is underway is steering, not fresh");
 
 process.exit(failed ? 1 : 0);

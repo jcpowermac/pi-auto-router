@@ -15,6 +15,6 @@
 	},
 	"threshold": 0.5,
 	"logFile": "~/.pi/agent/auto-router.jsonl",
-	"contextWindow": 1000000,
+	"contextWindow": 200000,
 	"maxTokens": 65536
 }

@@ -18,6 +18,16 @@ start = doc.index("```typescript") + len("```typescript\n")
 end = doc.index("```", start)
 embedded = doc[start:end]
 
+# The benchmark must ask exactly what the router asks; verify the shared strings.
+for needle in (
+    "You judge software engineering work requests.",
+    "How demanding is the software engineering work requested in `prompt`?",
+    "Does the work in `prompt` need web research?",
+):
+    if needle in code and needle not in (root / "bench" / "bench-router.py").read_text():
+        print(f"DRIFT: bench-router.py no longer contains {needle!r}")
+        sys.exit(1)
+
 if embedded == code:
     print("doc code block matches extensions/auto-router.ts")
     sys.exit(0)
