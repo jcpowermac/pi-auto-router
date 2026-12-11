@@ -19,7 +19,8 @@ physical model plus a thinking level.
 | classifier unavailable | thinking-level map (`low`/`medium` → workhorse, `high`/`max`/`xhigh` → strong) | routing must never fail a turn |
 
 Selected level `high`/`max` (and `xhigh` for providers using it) always forces the
-strong model — Ctrl+P remains a deliberate escalation. Precedence among classifier
+strong model — Ctrl+P remains a deliberate escalation, and it suppresses the
+judgment and research routes too. Precedence among classifier
 verdicts: complex > judgment > research > workhorse. A judgment request that is
 also complex goes to the strong model; judgment beats research so audit requests
 do not land on the research model. The judgment question is sent only when
@@ -33,7 +34,7 @@ deliberate throw inside `route()`.
 ## State model
 
 `route()` returns `{model, thinkingLevel, state}`. The state is
-`{pComplex, pResearch, model, source}` for the current turn. Pi stores any returned
+`{pComplex, pResearch, pJudgment, model, source}` for the current turn. Pi stores any returned
 object as new state before the request is sent, so each branch must return the
 existing state (`state ?? request.state` in `routeTo`) unless it deliberately
 replaces it. State follows the session branch and survives compaction.
@@ -51,8 +52,8 @@ completed turn as steering; the unit tests caught it before release.
 The classifier answers TypeSafe-System-One-style questions
 (`POST {url}` with `{model, state, instructions, questions}`) in a single forward
 pass — no tokens are generated, so answer latency is prompt-prefill-bound. One
-call answers both questions (complexity, research) with probabilities; the router
-routes on `P ≥ threshold` (default 0.5, deliberately untuned — the decision log
+call answers the questions (complexity, research, plus judgment when
+`models.auditor` is set) with probabilities; the router routes on `P ≥ threshold` (default 0.5, deliberately untuned — the decision log
 exists to tune it with real traffic).
 
 Failure semantics, verified on the reference machine:
@@ -62,7 +63,11 @@ Failure semantics, verified on the reference machine:
 - transient HTTP failure (e.g. a 5xx while the model cold-loads): one retry
   after 2 s, then fallback
 - unparseable success body: immediate fallback; well-formed JSON with missing
-  probabilities: one retry, then fallback
+  probability answers: one bounded retry, then fallback — except a missing
+  judgment answer with an auditor tier configured, which after the retry uses
+  the two answers it has instead of losing the whole classifier (a server that
+  drops the third question degrades only the audit route). This path is
+  regression-tested in `bench/test-classifyTurn.mjs`.
 - a warm oMLX classifier answers in ~0.5–3 s; a cold wake after idle can take
   ~10–25 s once, absorbed by the default 30 s timeout
 
@@ -104,6 +109,15 @@ The dispatch, sticky-turn, and stopped-server fallback runs read the
 `message_start` events and the decision log exactly as described above; they
 are reproducible on any machine with the config in place.
 
+### Auditor-tier verification (added after review round 3)
+
+Dispatch-verified on the reference machine: audit-style prompt (evaluate which
+incident claims the evidence supports) routed to the auditor model with
+pJudgment 0.998; escalated audit prompts route to the strong model. A classifier
+200-body missing the judgment answer terminates after one retry and routes on
+the two remaining answers — guarded by `bench/test-classifyTurn.mjs`, which
+also pins the level-map fallback and the catalog-degrade chain.
+
 ## Classifier benchmark (reference run)
 
 `bench/bench-router.py` runs the exact questions the router asks, through the
@@ -141,7 +155,9 @@ shows borderline (0.4–0.6) probabilities piling up.
  *   steering mid-turn                 -> reuse the turn's stored decision
  *   new user message                  -> a local Jev-style decision model (openjev)
  *                                          rates the work:
- *                                            web research + standard    -> researcher
+ *                                            web research + standard     -> researcher
+ *                                            judgment/audit (when models.auditor
+ *                                            is set) + not complex        -> auditor
  *                                            `complex` or high/max level -> strong
  *                                            `standard` otherwise        -> workhorse
  *   classifier unavailable            -> falls back to the thinking-level map
@@ -365,11 +381,19 @@ async function classifyTurn(request: RouterRequest): Promise<Verdict | null> {
 				const pComplex = body.answers?.complexity?.probabilities?.complex;
 				const pResearch = body.answers?.research?.probabilities?.web_research;
 				const pJudgment = body.answers?.judgment?.probabilities?.judgment;
-				// The judgment question is sent only when an auditor tier exists, so a
-				// missing answer there is a malformed body worth one retry, not a verdict.
-				if (CONFIG!.models.auditor && pJudgment === undefined) continue;
+				// A judgment answer is required only when an auditor tier exists. A
+				// 200 that omits it gets one bounded retry (malformed body); if the
+				// server consistently drops the question, use the two answers we
+				// have rather than losing the whole classifier (review round 3 —
+				// a bare `continue` here used to bypass the retry bound and hang).
 				if (pComplex !== undefined && pResearch !== undefined) {
-					return { pComplex, pResearch, ...(pJudgment !== undefined ? { pJudgment } : {}) };
+					if (pJudgment !== undefined || !CONFIG!.models.auditor) {
+						return { pComplex, pResearch, ...(pJudgment !== undefined ? { pJudgment } : {}) };
+					}
+					if (attempt >= CONFIG!.classifier.retries) {
+						console.warn("pi-auto-router: classifier dropped the judgment answer; routing without judgment.");
+						return { pComplex, pResearch };
+					}
 				}
 			}
 		} catch {
@@ -450,7 +474,7 @@ export default function (pi: ExtensionAPI) {
 			// Steering mid-turn: reuse the turn's stored decision instead of paying
 			// another classification. Falls through when no state exists yet.
 			if (isSteering(request.messages) && request.state?.model) {
-				log({ reason: request.reason, source: "state", routed: request.state.model, pComplex: request.state.pComplex, pResearch: request.state.pResearch });
+				log({ reason: request.reason, source: "state", routed: request.state.model, pComplex: request.state.pComplex, pResearch: request.state.pResearch, pJudgment: request.state.pJudgment });
 				return routeTo(request, ctx, request.state.model);
 			}
 			// New user message: the decision model judges the work. A selected

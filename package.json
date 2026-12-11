@@ -2,11 +2,12 @@
 	"name": "pi-auto-router",
 	"version": "1.0.0",
 	"private": true,
+	"type": "module",
 	"description": "Virtual-model auto-routing for the pi coding agent, classified by a local openjev decision model",
 	"license": "Apache-2.0",
 	"scripts": {
 		"typecheck": "node scripts/check-types.mjs",
-		"test": "node bench/test-isSteering.mjs",
+		"test": "node bench/test-isSteering.mjs && node bench/test-classifyTurn.mjs",
 		"check:doc": "python3 scripts/check-doc-sync.py"
 	}
 }

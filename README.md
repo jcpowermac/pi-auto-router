@@ -12,6 +12,13 @@ on macOS or [llama.cpp](https://llama.app) ≥ 0.6.0 on Linux, on your own machi
 - evaluation/audit/verification work → your **auditor** model (optional; omit the
   config entry and such prompts go to the workhorse)
 - everything else → your **workhorse** model
+
+Precedence between verdicts: demanding > audit > research. A prompt that is both
+demanding and an audit goes to your strong model; a prompt that is both an audit
+and research (e.g. "verify this research summary against current sources") goes
+to the auditor. A high/max/xhigh selection wins over everything — it also
+suppresses the audit and research routes — so Ctrl+P always lands on the strong
+model.
 - thinking level `high`/`max` (and `xhigh`, where providers use it) always forces the strong model —
   Ctrl+P stays a manual escalation, even when the classifier is down
 
@@ -106,6 +113,9 @@ pi -p --no-session --mode json --model '<your-provider>/auto:low' \
   | grep message_start                       # -> your strong model
 pi -p --no-session --mode json --model '<your-provider>/auto:low' 'Reply with exactly: ok' \
   | grep message_start                       # -> your workhorse
+pi -p --no-session --mode json --model '<your-provider>/auto:low' \
+  'Here are two analyses of an incident. Evaluate which claims the evidence actually supports and flag every unsupported assertion. No tools.' \
+  | grep message_start                       # -> your auditor (when configured)
 tail ~/.pi/agent/auto-router.jsonl           # source, routed model, probabilities
 ```
 
@@ -129,7 +139,7 @@ may fail once right after boot or idle — rerun before concluding the config is
 | `classifier.retries` | `1` | retries for transient HTTP failures (2 s backoff) |
 | `threshold` | `0.5` | route up when P(option) ≥ threshold |
 | `logFile` | `~/.pi/agent/auto-router.jsonl` | decision log; leading `~` expands |
-| `contextWindow` / `maxTokens` | 1M / 64K | shown before the first response; set `contextWindow` to the smallest window among your three models |
+| `contextWindow` / `maxTokens` | 1M / 64K | shown before the first response; set `contextWindow` to the smallest window among your configured models |
 
 Design detail and the verification methodology: [doc/design.md](doc/design.md).
 Benchmark the classifier pairing yourself with [bench/bench-router.py](bench/bench-router.py).
@@ -137,7 +147,8 @@ Benchmark the classifier pairing yourself with [bench/bench-router.py](bench/ben
 If you use [pi-subagents](https://github.com/earendil-works/pi-subagents), also merge
 [settings.example.json](settings.example.json) under the top-level `"subagents"` key of
 `~/.pi/agent/settings.json`: it pins subagent roles (including the `evidence-auditor`
-judge seat) to models by measured strength.
+judge seat) to models by measured strength. Those pins bypass this router —
+`<provider>/auto` classifies only requests made with the virtual model.
 
 A model leaving your gateway does not break routing: when a configured model is
 missing from the catalog, requests degrade to the next configured tier and log

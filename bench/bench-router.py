@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Compare two decision models as this router's classifier.
 
-Runs the exact questions extensions/auto-router.ts asks, through the exact HTTP
-call (same /v1/systemone payload), across ten varied prompts and REPS
+Runs the base questions extensions/auto-router.ts asks (complexity, research),
+through the exact HTTP call (same /v1/systemone payload) — the optional
+auditor tier adds a third question the bench does not cover — across ten varied prompts and REPS
 repetitions per model, sequentially. Requires ~/.pi/agent/auto-router.json (the
 router's own config) for the endpoint, model key, and default small model.
 

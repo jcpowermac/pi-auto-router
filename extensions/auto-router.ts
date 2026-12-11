@@ -9,7 +9,9 @@
  *   steering mid-turn                 -> reuse the turn's stored decision
  *   new user message                  -> a local Jev-style decision model (openjev)
  *                                          rates the work:
- *                                            web research + standard    -> researcher
+ *                                            web research + standard     -> researcher
+ *                                            judgment/audit (when models.auditor
+ *                                            is set) + not complex        -> auditor
  *                                            `complex` or high/max level -> strong
  *                                            `standard` otherwise        -> workhorse
  *   classifier unavailable            -> falls back to the thinking-level map
@@ -233,11 +235,19 @@ async function classifyTurn(request: RouterRequest): Promise<Verdict | null> {
 				const pComplex = body.answers?.complexity?.probabilities?.complex;
 				const pResearch = body.answers?.research?.probabilities?.web_research;
 				const pJudgment = body.answers?.judgment?.probabilities?.judgment;
-				// The judgment question is sent only when an auditor tier exists, so a
-				// missing answer there is a malformed body worth one retry, not a verdict.
-				if (CONFIG!.models.auditor && pJudgment === undefined) continue;
+				// A judgment answer is required only when an auditor tier exists. A
+				// 200 that omits it gets one bounded retry (malformed body); if the
+				// server consistently drops the question, use the two answers we
+				// have rather than losing the whole classifier (review round 3 —
+				// a bare `continue` here used to bypass the retry bound and hang).
 				if (pComplex !== undefined && pResearch !== undefined) {
-					return { pComplex, pResearch, ...(pJudgment !== undefined ? { pJudgment } : {}) };
+					if (pJudgment !== undefined || !CONFIG!.models.auditor) {
+						return { pComplex, pResearch, ...(pJudgment !== undefined ? { pJudgment } : {}) };
+					}
+					if (attempt >= CONFIG!.classifier.retries) {
+						console.warn("pi-auto-router: classifier dropped the judgment answer; routing without judgment.");
+						return { pComplex, pResearch };
+					}
 				}
 			}
 		} catch {
@@ -318,7 +328,7 @@ export default function (pi: ExtensionAPI) {
 			// Steering mid-turn: reuse the turn's stored decision instead of paying
 			// another classification. Falls through when no state exists yet.
 			if (isSteering(request.messages) && request.state?.model) {
-				log({ reason: request.reason, source: "state", routed: request.state.model, pComplex: request.state.pComplex, pResearch: request.state.pResearch });
+				log({ reason: request.reason, source: "state", routed: request.state.model, pComplex: request.state.pComplex, pResearch: request.state.pResearch, pJudgment: request.state.pJudgment });
 				return routeTo(request, ctx, request.state.model);
 			}
 			// New user message: the decision model judges the work. A selected
