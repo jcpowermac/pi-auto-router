@@ -1,4 +1,4 @@
-// Unit tests for classifyTurn() and the routingdecision in extensions/auto-router.ts.
+// Unit tests for classifyTurn() and the routing decision in extensions/auto-router.ts.
 // Imports the real extension under a fake HOME so it reads throwaway config and
 // writes its log nowhere real. globalThis.fetch is stubbed per scenario — no
 // classifier server is contacted. The regression this guards: a 200 body that
@@ -6,13 +6,13 @@
 // looping forever (review round 3).
 //
 // Run: node bench/test-classifyTurn.mjs
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { rmSync } from "node:fs";
 
 const FAKE_HOME = "/tmp/pi-auto-router-test-home";
 rmSync(FAKE_HOME, { recursive: true, force: true });
 mkdirSync(`${FAKE_HOME}/.pi/agent`, { recursive: true });
-writeFileSync(`${FAKE_HOME}/.pi/agent/auto-router.json`, JSON.stringify({
+const BASE_CONFIG = {
 	provider: "testprov",
 	models: {
 		workhorse: "testprov/workhorse-m",
@@ -22,8 +22,14 @@ writeFileSync(`${FAKE_HOME}/.pi/agent/auto-router.json`, JSON.stringify({
 	},
 	classifier: { url: "http://classifier.test/v1/systemone", model: "stub-m", key: "k", timeoutMs: 5_000, retries: 1 },
 	threshold: 0.5,
-	logFile: `${FAKE_HOME}/log.jsonl`,
-}));
+};
+// Each config scenario gets its own log file so decision-log assertions and
+// budget counts cannot see routes written by another scenario.
+const writeConfig = (overrides = {}, logName = "log.jsonl") => writeFileSync(
+	`${FAKE_HOME}/.pi/agent/auto-router.json`,
+	JSON.stringify({ ...BASE_CONFIG, logFile: `${FAKE_HOME}/${logName}`, ...overrides }),
+);
+writeConfig();
 process.env.HOME = FAKE_HOME; // must be set before the import: loadConfig reads it
 
 const scenarios = {
@@ -37,6 +43,16 @@ const scenarios = {
 		research: { probabilities: { web_research: 0.1 } },
 	} } },
 	connectionError: { calls: 0, error: new Error("connection refused") },
+	researchAnswer: { calls: 0, body: { answers: {
+		complexity: { probabilities: { complex: 0.1 } },
+		research: { probabilities: { web_research: 0.9 } },
+		judgment: { probabilities: { judgment: 0.1 } },
+	} } },
+	plainAnswer: { calls: 0, body: { answers: {
+		complexity: { probabilities: { complex: 0.1 } },
+		research: { probabilities: { web_research: 0.1 } },
+		judgment: { probabilities: { judgment: 0.1 } },
+	} } },
 };
 let current;
 globalThis.fetch = async () => {
@@ -56,9 +72,18 @@ const registry = {
 const request = (messages = [{ role: "user", content: "judge this" }], level = "low") => ({
 	reason: "user", thinkingLevel: level, messages, signal: undefined, state: undefined,
 });
-const route = async (...args) => {
-	const { model, state } = await registered.route(request(...args), { modelRegistry: registry });
-	return { routed: model.provider + "/" + model.id, source: state.source, pJudgment: state.pJudgment };
+const routeVia = async (reg, ...args) => {
+	const { model, state } = await reg.route(request(...args), { modelRegistry: registry });
+	return { routed: model.provider + "/" + model.id, source: state.source, pJudgment: state.pJudgment, model: state.model };
+};
+const route = (...args) => routeVia(registered, ...args);
+// loadConfig() runs at import time, so a second config scenario needs a fresh
+// module instance: rewrite the config, re-import with a cache-busting query.
+const loadExtension = async (tag, overrides) => {
+	writeConfig(overrides, `log-${tag}.jsonl`);
+	let reg;
+	(await import(`../extensions/auto-router.ts?${tag}`)).default({ registerVirtualModel: (def) => (reg = def) });
+	return reg;
 };
 
 const timeline = setTimeout(() => { console.error("FAIL: classifyTurn never terminated (infinite loop)"); process.exit(1); }, 20_000);
@@ -141,6 +166,290 @@ const steerResult = await registered.route({
 	signal: undefined, state: escResult.state,
 }, { modelRegistry: registry });
 eq("steering after the flip stays on the strong model", steerResult.model.provider + "/" + steerResult.model.id, "testprov/strong-m");
+
+// --- frontier config block ---
+// Back-compat contract: no `frontier` key means byte-identical old behavior.
+current = scenarios.fullThreeAnswers;
+r = await route();
+eq("no frontier block: fresh route unchanged", r.routed, "testprov/auditor-m");
+
+// A malformed optional block must never take the whole router offline: any
+// shape but an object naming a "provider/model-id" model means "no frontier
+// tier", warns, and registers normally.
+const badFrontier = await loadExtension("cfg2", { frontier: { model: "no-provider-prefix" } });
+eq("frontier model without a slash still registers", typeof badFrontier?.route, "function");
+r = await routeVia(badFrontier, [{ role: "user", content: "ship it" }], "max");
+eq("frontier model without a slash leaves max on the strong rung", r.routed, "testprov/strong-m");
+
+const nullFrontier = await loadExtension("cfg2b", { frontier: null });
+eq("frontier: null registers the router", typeof nullFrontier?.route, "function");
+r = await routeVia(nullFrontier, [{ role: "user", content: "ship it" }], "max");
+eq("frontier: null routes max to the strong rung", r.routed, "testprov/strong-m");
+
+const emptyFrontier = await loadExtension("cfg2c", { frontier: {} });
+eq("frontier: {} registers the router", typeof emptyFrontier?.route, "function");
+
+const defaultFrontier = await loadExtension("cfg3", { frontier: { model: "testprov/frontier-m" } });
+eq("frontier block with only a model registers", typeof defaultFrontier?.route, "function");
+
+// --- two-rung escalation cascade ---
+const turnMessages = (answers) => {
+	const messages = [{ role: "user", content: "big task" }];
+	for (let i = 0; i < answers; i++) messages.push({ role: "assistant", content: "a" }, { role: "toolResult", content: "r" });
+	return messages;
+};
+const contVia = (reg, stickyId, answers, modelRegistry = registry) => reg.route({
+	reason: "continuation", thinkingLevel: "low", messages: turnMessages(answers), signal: undefined,
+	state: { pComplex: 0.1, pResearch: 0.1, pJudgment: 0.1, model: `testprov/${stickyId}`, source: "classifier" },
+	previous: { model: { provider: "testprov", id: stickyId }, thinkingLevel: "low" },
+}, { modelRegistry });
+const routedTo = (result) => result.model.provider + "/" + result.model.id;
+const waitForLogNote = async (logName, prefix) => {
+	for (let i = 0; i < 100; i++) {
+		try {
+			const lines = readFileSync(`${FAKE_HOME}/${logName}`, "utf8").trim().split("\n")
+				.map((line) => { try { return JSON.parse(line); } catch { return null; } });
+			const hit = lines.find((entry) => String(entry?.note ?? "").startsWith(prefix));
+			if (hit) return hit;
+		} catch { /* log not written yet */ }
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	return null;
+};
+
+// Defaults (50/300/2): the frontier rung is a marathon backstop, so 20 answers
+// still escalate only as far as the strong rung, and 50 reaches the frontier.
+let esc2 = await contVia(defaultFrontier, "workhorse-m", 20);
+eq("default frontier threshold: 20 answers stop at the strong rung", routedTo(esc2), "testprov/strong-m");
+esc2 = await contVia(defaultFrontier, "workhorse-m", 49);
+eq("default frontier threshold: 49 answers stay on the strong rung", routedTo(esc2), "testprov/strong-m");
+esc2 = await contVia(defaultFrontier, "workhorse-m", 50);
+eq("default frontier threshold: 50 answers reach the frontier", routedTo(esc2), "testprov/frontier-m");
+
+// afterRequests: 0 disables the frontier rung, like escalateAfterRequests: 0.
+const frontierOff = await loadExtension("cfg14", { frontier: { model: "testprov/frontier-m", afterRequests: 0 } });
+esc2 = await contVia(frontierOff, "workhorse-m", 50);
+eq("frontier.afterRequests 0 disables the frontier rung", routedTo(esc2), "testprov/strong-m");
+
+// Post-12/18 shape: workhorse == strong (GLM). A long turn there must not
+// "escalate" to the model it is already on; it waits for the frontier rung.
+const glmShape = await loadExtension("cfg4", {
+	models: { workhorse: "testprov/strong-m", strong: "testprov/strong-m", researcher: "testprov/researcher-m", auditor: "testprov/auditor-m" },
+	frontier: { model: "testprov/frontier-m", afterRequests: 50 },
+});
+esc2 = await contVia(glmShape, "strong-m", 10);
+eq("long GLM turn does not self-escalate", routedTo(esc2), "testprov/strong-m");
+esc2 = await contVia(glmShape, "strong-m", 50);
+eq("long GLM turn reaches the frontier at its threshold", routedTo(esc2), "testprov/frontier-m");
+const glmState = (await contVia(glmShape, "strong-m", 50)).state;
+eq("frontier escalation carries its model into state", glmState.model, "testprov/frontier-m");
+
+const cascade = await loadExtension("cfg5", { frontier: { model: "testprov/frontier-m", afterRequests: 50 } });
+esc2 = await contVia(cascade, "workhorse-m", 10);
+eq("workhorse turn still escalates to strong first", routedTo(esc2), "testprov/strong-m");
+esc2 = await contVia(cascade, "workhorse-m", 50);
+eq("workhorse turn reaches the frontier past its threshold", routedTo(esc2), "testprov/frontier-m");
+esc2 = await contVia(cascade, "auditor-m", 20);
+eq("long auditor turn is exempt from the frontier rung", routedTo(esc2), "testprov/auditor-m");
+
+// frontier.afterRequests below the strong rung: each rung fires on its own
+// threshold, and the frontier rung is still evaluated first.
+const lowFrontier = await loadExtension("cfg6", {
+	escalateAfterRequests: 5,
+	frontier: { model: "testprov/frontier-m", afterRequests: 8 },
+});
+esc2 = await contVia(lowFrontier, "workhorse-m", 7);
+eq("below the frontier threshold the strong rung still fires", routedTo(esc2), "testprov/strong-m");
+esc2 = await contVia(lowFrontier, "workhorse-m", 8);
+eq("frontier threshold below the strong rung fires directly", routedTo(esc2), "testprov/frontier-m");
+
+// Same order with the default strong rung (10): at 8 answers only the frontier
+// rung qualifies, and at 7 both rungs are below threshold so nothing fires.
+const frontierBelowDefaultStrong = await loadExtension("cfg8", {
+	frontier: { model: "testprov/frontier-m", afterRequests: 8 },
+});
+esc2 = await contVia(frontierBelowDefaultStrong, "workhorse-m", 8);
+eq("frontier rung fires alone below the default strong rung", routedTo(esc2), "testprov/frontier-m");
+esc2 = await contVia(frontierBelowDefaultStrong, "workhorse-m", 7);
+eq("below both thresholds the turn stays sticky", routedTo(esc2), "testprov/workhorse-m");
+
+// --- monthly frontier budget cap ---
+// The cap counts this month's frontier routes in the decision log (150 by
+// default: $300 / $2). A capped attempt stays free-tier and says so.
+const glmModels = { workhorse: "testprov/strong-m", strong: "testprov/strong-m", researcher: "testprov/researcher-m", auditor: "testprov/auditor-m" };
+const budgetShape = await loadExtension("cfg9", {
+	models: glmModels,
+	frontier: { model: "testprov/frontier-m", afterRequests: 20 },
+});
+const thisMonth = new Date().toISOString().slice(0, 7);
+const lastMonthDate = new Date();
+lastMonthDate.setUTCDate(1);
+lastMonthDate.setUTCMonth(lastMonthDate.getUTCMonth() - 1);
+const lastMonth = lastMonthDate.toISOString().slice(0, 7);
+// shortcut: re-seeds assume the sticky branch awaits no I/O, so no queued append can land after the seed — flush the log first if that path ever awaits.
+const seedFrontierLog = (count, badLines = 0, monthPrefix = thisMonth, logName = "log-cfg9.jsonl") => {
+	const lines = [];
+	for (let i = 0; i < count; i++) lines.push(JSON.stringify({ ts: `${monthPrefix}-05T10:00:00.000Z`, routed: "testprov/frontier-m", source: "classifier" }));
+	for (let i = 0; i < badLines; i++) lines.push('{"ts": "truncated');
+	writeFileSync(`${FAKE_HOME}/${logName}`, lines.join("\n") + "\n");
+};
+
+seedFrontierLog(150, 1);
+let esc3 = await contVia(budgetShape, "strong-m", 20);
+eq("capped frontier attempt stays on the sticky model", routedTo(esc3), "testprov/strong-m");
+const capEntry = await waitForLogNote("log-cfg9.jsonl", "frontier budget cap reached");
+eq("capped attempt logs the cap note", capEntry?.note, "frontier budget cap reached");
+eq("cap note is a state decision", capEntry?.source, "state");
+
+// Same cap on a shape whose strong rung is real: the blocked frontier rung
+// must fall through to the strong model, not just back to sticky.
+const workhorseCapped = await loadExtension("cfg11", { frontier: { model: "testprov/frontier-m", afterRequests: 20 } });
+seedFrontierLog(150, 0, thisMonth, "log-cfg11.jsonl");
+esc3 = await contVia(workhorseCapped, "workhorse-m", 20);
+eq("capped frontier attempt falls through to the strong rung", routedTo(esc3), "testprov/strong-m");
+
+seedFrontierLog(149);
+esc3 = await contVia(budgetShape, "strong-m", 20);
+eq("one frontier route under the cap still escalates", routedTo(esc3), "testprov/frontier-m");
+// A capped marathon says so once per turn, not once per request: the state
+// carries frontierCapNoted from the first blocked attempt on.
+const cappedTurn = await loadExtension("cfg16", { models: glmModels, frontier: { model: "testprov/frontier-m", afterRequests: 20 } });
+seedFrontierLog(150, 0, thisMonth, "log-cfg16.jsonl");
+const countLogNotes = (logName, prefix) => {
+	try {
+		return readFileSync(`${FAKE_HOME}/${logName}`, "utf8").trim().split("\n")
+			.filter((line) => { try { return String(JSON.parse(line).note ?? "").startsWith(prefix); } catch { return false; } }).length;
+	} catch { return 0; }
+};
+let cappedState;
+for (let i = 0; i < 3; i++) {
+	const cappedAttempt = await cappedTurn.route({
+		reason: "continuation", thinkingLevel: "low", messages: turnMessages(20), signal: undefined,
+		state: cappedState ?? { pComplex: 0.1, pResearch: 0.1, pJudgment: 0.1, model: "testprov/strong-m", source: "classifier" },
+		previous: { model: { provider: "testprov", id: "strong-m" }, thinkingLevel: "low" },
+	}, { modelRegistry: registry });
+	cappedState = cappedAttempt.state;
+}
+await new Promise((resolve) => setTimeout(resolve, 300));
+eq("capped state marks the cap note", cappedState.frontierCapNoted, true);
+eq("capped marathon logs the cap note once per turn", countLogNotes("log-cfg16.jsonl", "frontier budget cap reached"), 1);
+
+seedFrontierLog(149, 1);
+esc3 = await contVia(budgetShape, "strong-m", 20);
+eq("malformed log lines are skipped, not counted", routedTo(esc3), "testprov/frontier-m");
+
+seedFrontierLog(150, 0, lastMonth);
+esc3 = await contVia(budgetShape, "strong-m", 20);
+eq("last month's frontier routes do not count", routedTo(esc3), "testprov/frontier-m");
+
+rmSync(`${FAKE_HOME}/log-cfg9.jsonl`, { force: true });
+esc3 = await contVia(budgetShape, "strong-m", 20);
+eq("missing decision log counts as zero spend", routedTo(esc3), "testprov/frontier-m");
+
+// --- session struggle memory ---
+const struggleModule = await loadExtension("cfg7", { frontier: { model: "testprov/frontier-m", afterRequests: 50 } });
+// Completed turns of N answers on `model`, then a fresh user prompt.
+// History carries the full `provider/model-id` in `message.model`, exactly as
+// real assistant messages do (the bare-id fixtures this replaced hid a
+// production-dead comparison).
+const struggleHistory = (turnSizes, model = "testprov/researcher-m") => {
+	const messages = [];
+	for (const answers of turnSizes) {
+		messages.push({ role: "user", content: "release task" });
+		for (let i = 0; i < answers; i++) messages.push({ role: "assistant", content: "a", model }, { role: "toolResult", content: "r" });
+	}
+	messages.push({ role: "user", content: "now fix the flaky test" });
+	return messages;
+};
+
+// The 2026-12-09 `release` session shape: consecutive user turns of 35/18/18/22
+// answers on the researcher, each counter reset by a correction.
+current = scenarios.researchAnswer;
+r = await routeVia(struggleModule, struggleHistory([35, 18]));
+eq("repeated long researcher turns promote the fresh turn to strong", r.routed, "testprov/strong-m");
+const struggleEntry = await waitForLogNote("log-cfg7.jsonl", "session struggle memory");
+eq("struggle promotion logs the repeated-turn count", struggleEntry?.note, "session struggle memory: 2 long turns on testprov/researcher-m");
+eq("struggle promotion never selects the frontier", r.routed === "testprov/frontier-m", false);
+
+// Long turns on a model the verdict does not repeat: no promotion.
+current = scenarios.plainAnswer;
+r = await routeVia(struggleModule, struggleHistory([35, 18]));
+eq("struggle on another model does not override the verdict", r.routed, "testprov/workhorse-m");
+
+// Auditor turns are exempt from struggle memory too: long audit turns must not
+// shadow a researcher that also ran long twice in the same session.
+const auditorHistory = struggleHistory([35, 18], "testprov/auditor-m").slice(0, -1);
+current = scenarios.researchAnswer;
+r = await routeVia(struggleModule, [...auditorHistory, ...struggleHistory([35, 18])]);
+eq("long auditor turns do not shadow a struggling researcher", r.routed, "testprov/strong-m");
+
+// Post-12/18 shape: the struggled model IS strong, so the promotion is a
+// deliberate no-op — no same-model hop, no note.
+current = scenarios.plainAnswer;
+r = await routeVia(glmShape, struggleHistory([35, 18], "testprov/strong-m"));
+eq("no-op: a struggled strong model stays on strong", r.routed, "testprov/strong-m");
+eq("no-op: struggle promotion is not logged", await waitForLogNote("log-cfg4.jsonl", "session struggle memory"), null);
+
+// Rule 1's promotion is free-tier: it needs no frontier block to exist.
+const noFrontierStruggle = await loadExtension("cfg13", {});
+current = scenarios.researchAnswer;
+r = await routeVia(noFrontierStruggle, struggleHistory([35, 18]));
+eq("struggle memory promotes with no frontier block", r.routed, "testprov/strong-m");
+
+// One long turn is not yet a pattern.
+current = scenarios.researchAnswer;
+r = await routeVia(struggleModule, struggleHistory([18]));
+eq("a single long turn does not promote", r.routed, "testprov/researcher-m");
+
+// Fresh session: no history, no promotion.
+r = await routeVia(struggleModule);
+eq("a fresh session routes by the verdict", r.routed, "testprov/researcher-m");
+
+// --- manual max escalation and the degrade chain ---
+const manualMax = await loadExtension("cfg10", { frontier: { model: "testprov/frontier-m" } });
+current = { calls: 0, body: scenarios.fullThreeAnswers.body };
+let maxResult = await routeVia(manualMax, [{ role: "user", content: "ship it" }], "max");
+eq("manual max routes to the frontier", maxResult.routed, "testprov/frontier-m");
+eq("manual max makes no classifier call", current.calls, 0);
+eq("manual max state keeps a steering reuse on the frontier", maxResult.model, "testprov/frontier-m");
+const manualEntry = await waitForLogNote("log-cfg10.jsonl", "manual frontier escalation");
+eq("manual max logs its note", manualEntry?.note, "manual frontier escalation");
+
+// A manual max is not gated by the budget cap: a human can still spend it.
+const capSpent = await loadExtension("cfg12", { frontier: { model: "testprov/frontier-m" } });
+seedFrontierLog(150, 0, thisMonth, "log-cfg12.jsonl");
+maxResult = await routeVia(capSpent, [{ role: "user", content: "ship it" }], "max");
+eq("manual max reaches the frontier with the cap spent", maxResult.routed, "testprov/frontier-m");
+
+// The budget counter treats hostile I/O as zero spend: a logFile that is a
+// directory makes the read throw, and the turn must still route.
+mkdirSync(`${FAKE_HOME}/log-hostile`, { recursive: true });
+const hostileLog = await loadExtension("cfg15", { frontier: { model: "testprov/frontier-m" }, logFile: `${FAKE_HOME}/log-hostile` });
+esc2 = await contVia(hostileLog, "workhorse-m", 50);
+eq("an unreadable decision log counts as zero spend", routedTo(esc2), "testprov/frontier-m");
+
+// No frontier block: max keeps today's behavior (strong).
+r = await route([{ role: "user", content: "ship it" }], "max");
+eq("max without a frontier block still routes to strong", r.routed, "testprov/strong-m");
+
+// Frontier-sticky turn whose frontier and strong models left the catalog
+// degrades through the free tiers instead of throwing.
+const freeOnlyRegistry = { find: (provider, id) => (id === "frontier-m" || id === "strong-m" ? undefined : { provider, id }) };
+const degraded = await contVia(manualMax, "frontier-m", 5, freeOnlyRegistry);
+eq("frontier-sticky turn degrades to the workhorse", routedTo(degraded), "testprov/workhorse-m");
+const degradeEntry = await waitForLogNote("log-cfg10.jsonl", "model testprov/frontier-m not in catalog");
+eq("degraded frontier route is a fallback", degradeEntry?.source, "fallback");
+
+// The frontier is the last link of the chain: with every free tier gone the
+// turn still finishes instead of throwing.
+const frontierOnlyRegistry = { find: (provider, id) => (id === "frontier-m" ? { provider, id } : undefined) };
+const chainTail = await contVia(manualMax, "researcher-m", 5, frontierOnlyRegistry);
+eq("the chain reaches the frontier when no free tier is left", routedTo(chainTail), "testprov/frontier-m");
+
+// Classifier verdicts cannot reach the frontier: a complex prompt stays strong.
+current = { calls: 0, body: complexBody };
+r = await routeVia(manualMax, [{ role: "user", content: "hard refactor" }], "low");
+eq("a complex verdict never selects the frontier", r.routed, "testprov/strong-m");
 
 clearTimeout(timeline);
 rmSync(FAKE_HOME, { recursive: true, force: true });

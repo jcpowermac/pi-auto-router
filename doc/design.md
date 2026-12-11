@@ -15,13 +15,16 @@ physical model plus a thinking level.
 | `direct` (compaction summaries, `streamSimple`) | workhorse | needs fidelity, not a router guess; a bad compaction silently loses context |
 | `continuation` / `retry` | the model already answering (or that failed); subject to `escalateAfterRequests` below | switching mid-turn discards prompt caches and thinking signatures |
 | continuation with ≥ `escalateAfterRequests` replies on workhorse/researcher | the strong model | a turn that keeps going on a small model is struggling; one cache miss beats an endless turn. Auditor turns are exempt (judge models legitimately take long turns); past the switch, sticky keeps the turn on the strong model |
+| continuation with ≥ `frontier.afterRequests` replies, frontier configured | the frontier model, while the month's budget lasts | the marathon backstop: the turn has outrun the free tiers, and the frontier is the last capability rung — gated by the monthly request pool |
+| new user message at level `max`, frontier configured | the frontier model | deliberate human escalation; the classifier is never asked, because no verdict can justify the price |
 | steering mid-turn | the turn's stored decision | a second classification costs latency and the turn already has context |
 | new user message | classifier verdict: complex → strong, judgment-and-not-complex → auditor (when configured), web-research-and-not-complex → researcher, else workhorse | the classifier predicts work type better than the user's last level choice |
 | classifier unavailable | thinking-level map (`low`/`medium` → workhorse, `high`/`max`/`xhigh` → strong) | routing must never fail a turn |
 
-Selected level `high`/`max` (and `xhigh` for providers using it) always forces the
-strong model — Ctrl+P remains a deliberate escalation, and it suppresses the
-judgment and research routes too. Precedence among classifier
+Selected level `high`/`max` (and `xhigh` for providers using it) always forces an
+escalation — the strong model, or the frontier model for `max` when a `frontier`
+block is configured — Ctrl+P remains a deliberate escalation, and it suppresses
+the judgment and research routes too. Precedence among classifier
 verdicts: complex > judgment > research > workhorse. A judgment request that is
 also complex goes to the strong model; judgment beats research so audit requests
 do not land on the research model. The judgment question is sent only when
@@ -29,8 +32,8 @@ do not land on the research model. The judgment question is sent only when
 
 When a configured model is missing from the catalog (a model can leave a
 gateway), `routeTo` walks the configured tiers — workhorse, strong, researcher,
-then auditor — and only throws when *all* are gone, which is the single
-deliberate throw inside `route()`.
+auditor, then the frontier model — and only throws when *all* are gone, which is
+the single deliberate throw inside `route()`.
 
 ### Turn-length escalation
 
@@ -52,6 +55,151 @@ workhorse and flipped to the strong model at request five; unit cases pin the
 boundary, the exemption, and stickiness below the threshold
 (`bench/test-classifyTurn.mjs`).
 
+With a frontier block configured the counter drives a second, budget-gated rung,
+so the escalation cascade is three tiers deep. Rungs are evaluated
+frontier-first, each against its own threshold, and a rung whose target is
+already the sticky model is skipped — which is what keeps the
+post-2026-12-18 shape (`workhorse` == `strong`) from hopping to itself at 10
+answers:
+
+```mermaid
+flowchart LR
+    W["workhorse or researcher turn"] -->|"10 answers: escalateAfterRequests"| S["strong"]
+    W -->|"50 answers: frontier.afterRequests"| G{"monthly frontier budget left?"}
+    S -->|"50 answers: frontier.afterRequests"| G
+    G -->|"yes"| F["frontier: paid seat"]
+    G -->|"no: log the cap once per turn"| S
+    M["human selects level max"] --> F
+```
+
+### Session struggle memory
+
+The per-turn counter cannot see a session that keeps failing one turn at a time:
+each user correction resets it, so five long turns in a row look like five
+ordinary ones. The history that produced this rule is a real debugging session in
+a release-engineering repo on 2026-12-09: five consecutive turns of 35, 18, 18,
+22 and 13 answers on one model, and the work finished in a single 15-answer turn
+once the human switched models by hand.
+
+`struggleRepeats(messages, escalateAfterRequests)` scans the *completed* turns of
+the session — everything between user messages, never the trailing new prompt —
+and returns the model with the most turns that reached
+`escalateAfterRequests` answers, when at least two such turns exist. Auditor
+turns are skipped, exactly like the escalation rung: long judge turns are
+normal, so they must not shadow a workhorse or researcher that struggled. On a
+fresh user message, if the classifier verdict would route to that same workhorse
+or researcher model again, the turn starts on the strong model instead and logs
+`session struggle memory: N long turns on <model>`. It is stateless: recomputed
+from `messages` on every request, so it needs no counter, no storage and no
+clock, and it survives restarts and compaction.
+
+Two limits are deliberate. The promotion never selects the frontier — rule 2's
+backstop and rule 4's manual `max` are the only frontier paths — and when the
+struggled model *is* `strong` (the post-2026-12-18 shape), the promotion is a
+deliberate no-op rather than a same-model cache miss; such sessions rely on the
+frontier backstop or a manual `max`. Both limits are pinned by unit test, and
+`scripts/session-audit.py` reproduces the history analysis that set the
+thresholds (turn lengths, bail-outs, struggle sessions, subagent run lengths).
+
+## Cost tier
+
+The `frontier` block is optional. Without it the router behaves exactly as it
+did before the tier existed and `max` still maps to the strong model.
+
+Two rules reach the frontier in normal operation, plus the last-resort catalog
+rescue, which is ungated but counted:
+
+1. **Struggle backstop** — a non-auditor turn that reaches
+   `frontier.afterRequests` answers (default 50, `0` disables the rung) switches
+   to the frontier model for the rest of the turn, while the month's budget
+   lasts. The rung is evaluated before the strong rung, and a rung whose target
+   is already the sticky model is skipped.
+2. **Deliberate escalation** — on a fresh user message, thinking level `max`
+   routes straight to the frontier and the turn stays there; the classifier is
+   not asked. `high` and `xhigh` keep the pre-frontier behavior (strong).
+
+The third path is the **last-resort catalog rescue**: when every free tier has
+left the catalog, the degrade chain ends on the frontier. It is ungated — a
+rescue that has nowhere else to go must not be silently overridden — but it is
+counted like any other frontier route.
+
+Classifier verdicts never select the frontier, `BY_LEVEL` never maps to it, and
+no turn *starts* on it: a frontier route always follows demonstrated struggle or
+an explicit human choice.
+
+**Budget rule.** The decision log is the only budget state.
+`frontierRequestsThisMonth` counts the lines whose `routed` is the frontier model
+and whose `ts` starts with the current UTC month; a missing or unreadable log
+counts as zero spend and malformed lines are skipped, so counting can never throw
+into a turn. The cap is
+`floor(frontier.budgetUsd / frontier.assumedCostPerRequestUsd)` — 150 requests by
+default ($300 at an assumed $2 each). At the cap the automatic rung is skipped,
+the first blocked attempt of the turn logs `frontier budget cap reached` (once
+per turn, not once per request), and the turn continues on the
+free tiers (strong rung, else sticky); routing never fails and never overspends
+silently. Manual `max` and the end-of-chain catalog rescue are deliberately
+ungated — a human's explicit escalation and a last-resort rescue must not be
+silently overridden — but every frontier route counts against the same pool, so
+automatic spend stops first when the month's pool is spent. Keep `frontier.model`
+distinct from `models.auditor`: the budget counts routes by id, so a shared seat
+would let audit traffic drain the frontier pool.
+
+**Degrade chain.** The frontier model is the last link: workhorse → strong →
+researcher → auditor → frontier. A route to a model that left the catalog
+degrades through the free tiers first; `routeTo` throws only when every tier is
+gone.
+
+**Reviewer seats.** Subagent roles are pinned to physical models in
+`settings.example.json`, so subagent requests never enter `route()` at all —
+only requests made with `<provider>/auto` are classified. Pinning the `reviewer`
+role to the frontier model sends every subagent review to the paid seat instead,
+deliberately and separately billed (est. $20–40/month at review volume). Either
+way, `scripts/frontier-spend.py --model '<frontier model id>'` reports the
+month's usage.
+
+## Routing flow
+
+One picture of the whole decision tree, in the order `route()` evaluates it. The
+embedded file at the end of this document is the byte-accurate reference; this
+diagram is the mental model, and every branch below exists in it.
+
+```mermaid
+flowchart TD
+    A["route request"] --> B{"reason == direct?"}
+    B -->|yes| WH["workhorse: compaction, streamSimple"]
+    B -->|no| C{"non-user reason with a failed or previous answer?"}
+    C -->|yes| D{"escalationTarget: does a rung fire?"}
+    D -->|"answers >= frontier.afterRequests and budget left"| FR["frontier"]
+    D -->|"frontier threshold met, budget spent: cap note once per turn, then the strong rung"| ST
+    D -->|"frontier threshold met, budget spent, no strong rung: cap note once per turn"| STICKY
+    D -->|"answers >= escalateAfterRequests"| ST["strong"]
+    D -->|"no rung fires, or the sticky model is the auditor"| STICKY["sticky: the model already answering"]
+    C -->|no| E{"steering and state.model set?"}
+    E -->|yes| REUSE["reuse the turn's stored model, no classification"]
+    E -->|no| F{"frontier configured and level == max?"}
+    F -->|yes| FR
+    F -->|no| G["classifyTurn"]
+    G --> H{"verdict?"}
+    H -->|"null: unreachable, timed out, aborted"| LVL["BY_LEVEL: low/medium to workhorse, high/max/xhigh to strong"]
+    H -->|"probabilities"| P["complex to strong; judgment to auditor when configured; research to researcher; else workhorse; a selected high/max/xhigh routes to strong and suppresses judgment and research"]
+    P --> S{"struggleRepeats names this same workhorse or researcher model?"}
+    S -->|yes| ST
+    S -->|no| KEEP["the verdict's model"]
+    WH --> R["routeTo"]
+    FR --> R
+    ST --> R
+    STICKY --> R
+    REUSE --> R
+    LVL --> R
+    KEEP --> R
+    R --> CAT{"model in the catalog?"}
+    CAT -->|yes| SEND["send with the routed thinking level"]
+    CAT -->|no| DEG["degrade chain: workhorse, strong, researcher, auditor, frontier"]
+    DEG --> ANY{"any configured model in the catalog?"}
+    ANY -->|yes| SEND2["send there, log source fallback"]
+    ANY -->|no| THROW["throw: every configured model is gone"]
+```
+
 ## State model
 
 `route()` returns `{model, thinkingLevel, state}`. The state is
@@ -67,6 +215,30 @@ steering. Seven message-shape cases are unit-tested in
 `bench/test-isSteering.mjs`, which extracts the function from the deployed file so
 the test cannot drift. The first implementation misdetected a fresh message after a
 completed turn as steering; the unit tests caught it before release.
+
+### State lifecycle
+
+`route()` writes a new state only on a fresh user message. Every other branch
+returns the state it was given (`state ?? request.state` in `routeTo`), and the
+escalation rung replaces just `state.model`, so a steering message after the
+switch keeps the turn on the escalated model instead of reclassifying it.
+
+```mermaid
+stateDiagram-v2
+    [*] --> NoState
+    NoState: request.state is undefined
+    Fresh: state.model is this turn's decision
+    Sticky: continuation or retry, state returned unchanged
+    Escalated: state.model replaced by the escalation rung
+    NoState --> Fresh: first user message writes the state
+    Fresh --> Sticky: continuation or retry
+    Sticky --> Sticky: continuation or retry
+    Sticky --> Escalated: answers reach a rung threshold
+    Escalated --> Escalated: continuation, retry or steering keep the escalated model
+    Fresh --> Fresh: steering reuses state.model and the next user message replaces the state
+    Escalated --> Fresh: next user message replaces the state
+    note right of NoState: a direct request reads the workhorse and returns the state untouched
+```
 
 ## Classifier protocol
 
@@ -114,8 +286,8 @@ catalog. Nothing inside `route()` throws on classifier or catalog problems.
    the workhorse via the level map with `source: "fallback"` logged, no
    user-visible error; server restarted — the same prompt routed to strong
    again through the classifier.
-6. **Log**: every decision appends one JSONL line (`source`, routed model, both
-   probabilities, prompt length — metadata only, never prompt text).
+6. **Log**: every decision appends one JSONL line (`source`, routed model, the
+   three probabilities, prompt length — metadata only, never prompt text).
 
 ### Reproduce this record
 
@@ -138,6 +310,36 @@ pJudgment 0.998; escalated audit prompts route to the strong model. A classifier
 200-body missing the judgment answer terminates after one retry and routes on
 the two remaining answers — guarded by `bench/test-classifyTurn.mjs`, which
 also pins the level-map fallback and the catalog-degrade chain.
+
+### Frontier-tier verification (added after the frontier review rounds)
+
+The unit suites grew to 76 asserts (69 routing in `bench/test-classifyTurn.mjs`,
+7 steering in `bench/test-isSteering.mjs`) covering the no-op-skip cascade,
+the frontier threshold boundaries (49/50 with defaults, the rung below the
+strong rung, `afterRequests: 0` disabling it), the budget gate (cap reached and
+noted once per turn, malformed lines, missing log, a log path that cannot be
+read, manual `max` still ungated past the cap), session struggle memory
+(override on full `provider/model-id` history, no override, auditor turns
+skipped, the no-op when `strong` is the struggled model, promotion with no
+frontier block configured, never the frontier), the frontier config block
+(absent, null, empty, malformed model — the router registers in every case),
+manual `max` with and without a frontier block, the frontier-last degrade
+chain, and the rule that no classifier verdict selects the frontier.
+`npm run typecheck` stays clean under `--strict`.
+
+Both operator scripts ship self-checks instead of a test framework, per repo
+convention: `python3 scripts/frontier-spend.py --self-check` (current-month
+count, other-month ignore, malformed skip) and
+`python3 scripts/session-audit.py --self-check` (turn and answer counts,
+bail-out detection, struggle sessions, subagent run lengths, all from synthetic
+sessions in a temp dir). Both were run against this machine's real decision log
+and session history: the audit reports 348 sessions, 2063 turns and 124
+subagent runs today, against the calibration run's 2058 turns and 118 runs — the
+difference is history since — and no subagent run uses the routed virtual model,
+so the review seats stay pinned.
+
+Docs are gated too: `npm run check:doc` byte-matches the embedded extension
+block, and the leak scan over the tree returns nothing.
 
 ## Classifier benchmark (reference run)
 
@@ -175,15 +377,19 @@ shows borderline (0.4–0.6) probabilities piling up.
  *   continuations/retries             -> sticky: the model already answering this turn
  *                                        (a workhorse/researcher turn dragging on
  *                                        past escalateAfterRequests replies -> the
- *                                        strong model for the rest of the turn)
+ *                                        strong model for the rest of the turn;
+ *                                        past frontier.afterRequests -> the frontier,
+ *                                        while its monthly budget lasts)
  *   steering mid-turn                 -> reuse the turn's stored decision
  *   new user message                  -> a local Jev-style decision model (openjev)
  *                                          rates the work:
  *                                            web research + standard     -> researcher
  *                                            judgment/audit (when models.auditor
  *                                            is set) + not complex        -> auditor
- *                                            `complex` or high/max level -> strong
+ *                                            `complex` or high/max/xhigh level -> strong
  *                                            `standard` otherwise        -> workhorse
+ *                                          (level `max` with a configured frontier
+ *                                           skips the classifier and goes frontier)
  *   classifier unavailable            -> falls back to the thinking-level map
  *
  * The classifier speaks the TypeSafe System One protocol (`/v1/systemone`),
@@ -227,6 +433,15 @@ interface Config {
 	logFile: string;
 	contextWindow: number;
 	maxTokens: number;
+	/** Optional paid frontier tier: reachable only by struggle or deliberate
+	 * max selection, capped at a monthly request count. */
+	frontier?: {
+		model: string;
+		/** Promote to the frontier after this many answers in one turn (marathon backstop). 0 disables. */
+		afterRequests: number;
+		budgetUsd: number;
+		assumedCostPerRequestUsd: number;
+	};
 }
 
 /** Read ~/.pi/agent/auto-router.json over code defaults. Null when unusable. */
@@ -265,12 +480,39 @@ function loadConfig(): Config | null {
 			return null;
 		}
 	}
+	// The frontier tier is present only as a non-null object naming a
+	// "provider/model-id" model. Any other shape (null, {}, a bare string) means
+	// "no frontier tier": warn once and register, so a malformed optional block
+	// can never take the whole router offline.
+	const frontierValue = parsedObject.frontier;
+	const frontierObject = (typeof frontierValue === "object" && frontierValue !== null ? frontierValue : {}) as Record<string, unknown>;
+	const frontierModel = typeof frontierObject.model === "string" ? frontierObject.model : "";
+	const hasFrontier = frontierValue !== null && typeof frontierValue === "object" && frontierModel.includes("/");
+	if (frontierValue !== undefined && !hasFrontier) {
+		const shape =
+			frontierValue === null ? "null"
+				: Array.isArray(frontierValue) ? "an array"
+					: typeof frontierValue === "object" ? 'an object without a "provider/model-id" model'
+						: `a ${typeof frontierValue}`;
+		console.warn(`pi-auto-router: frontier in ${CONFIG_PATH} must be an object with a "model": "provider/model-id" string (got ${shape}) — ignoring the frontier tier.`);
+	}
 	if (!provider || !workhorse || !strong) {
 		console.warn(`pi-auto-router: ${CONFIG_PATH} needs non-empty provider, models.workhorse and models.strong — the virtual model is not registered.`);
 		return null;
 	}
 	const numberOr = (value: unknown, fallback: number, min: number, max: number): number =>
 		typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+	// Defaults calibrated 2026-12-11: 50 requests keeps the auto-rung to a
+	// marathon backstop (only 3.3% of historical turns reach it); $300/month at
+	// an assumed $2/request allows 150 frontier requests.
+	const frontier = hasFrontier
+		? {
+			model: frontierModel,
+			afterRequests: numberOr(frontierObject.afterRequests, 50, 0, 1_000),
+			budgetUsd: numberOr(frontierObject.budgetUsd, 300, 1, 10_000),
+			assumedCostPerRequestUsd: numberOr(frontierObject.assumedCostPerRequestUsd, 2, 0.01, 100),
+		}
+		: undefined;
 	return {
 		provider,
 		models: { workhorse, strong, researcher, ...(auditor ? { auditor } : {}) },
@@ -286,6 +528,7 @@ function loadConfig(): Config | null {
 		logFile: typeof parsedObject.logFile === "string" ? expandHome(parsedObject.logFile) : os.homedir() + "/.pi/agent/auto-router.jsonl",
 		contextWindow: Math.max(1, numberOr(parsedObject.contextWindow, 1_000_000, 1, 100_000_000)),
 		maxTokens: Math.max(1, numberOr(parsedObject.maxTokens, 65_536, 1, 10_000_000)),
+		...(frontier ? { frontier } : {}),
 	};
 }
 
@@ -298,6 +541,9 @@ interface RouterState {
 	pJudgment: number | null;
 	model: string;
 	source: "classifier" | "state" | "fallback";
+	/** Set once the frontier rung was blocked by the monthly cap, so a capped
+	 * marathon logs its note on the first blocked attempt only. */
+	frontierCapNoted?: boolean;
 }
 
 /** Classifier answers for a new user message. pJudgment is present only when
@@ -455,6 +701,86 @@ function findModel(fullId: string): { provider: string; id: string } {
 	return { provider: fullId.slice(0, slash), id: fullId.slice(slash + 1) };
 }
 
+/** Completed prior turns that ran long on one model. Each user correction
+ * resets the per-turn counter, so repeats are a session-level struggle signal.
+ * Reads only the conversation (no state, log or clock); the trailing new prompt
+ * is never counted because a turn closes at the next user message. Auditor turns
+ * are skipped: judgment work legitimately runs long, so two long audit turns must
+ * not shadow a workhorse/researcher that also struggled. */
+function struggleRepeats(messages: readonly Message[], threshold: number): { model: string; count: number } | null {
+	if (threshold < 1) return null; // follows escalateAfterRequests=0 (disabled)
+	const completed = new Map<string, number>();
+	let turn = new Map<string, number>();
+	for (const message of messages) {
+		if (message.role === "user") {
+			let longest: string | undefined;
+			for (const [model, answers] of turn) {
+				if (answers >= threshold && (longest === undefined || answers > turn.get(longest)!)) longest = model;
+			}
+			if (longest !== undefined) completed.set(longest, (completed.get(longest) ?? 0) + 1);
+			turn = new Map();
+		} else if (message.role === "assistant" && message.model && message.model !== CONFIG!.models.auditor) {
+			turn.set(message.model, (turn.get(message.model) ?? 0) + 1);
+		}
+	}
+	let found: { model: string; count: number } | null = null;
+	for (const [model, count] of completed) {
+		if (count >= 2 && (!found || count > found.count)) found = { model, count };
+	}
+	return found;
+}
+
+/** Frontier routes already logged this month. The decision log is the only
+ * budget state: a missing or unreadable log counts as no spend, malformed
+ * lines are skipped, and counting never throws into the turn. */
+function frontierRequestsThisMonth(logFile: string, frontierModel: string): number {
+	const month = new Date().toISOString().slice(0, 7);
+	let count = 0;
+	try {
+		for (const line of readSync(logFile, "utf8").split("\n")) {
+			try {
+				const entry = JSON.parse(line) as { ts?: unknown; routed?: unknown };
+				if (typeof entry.ts === "string" && entry.ts.startsWith(month) && entry.routed === frontierModel) count++;
+			} catch {
+				// truncated or hand-edited line: skip it
+			}
+		}
+	} catch {
+		return 0;
+	}
+	return count;
+}
+
+/** The model a long turn should switch to, or null to stay sticky.
+ * Rungs are evaluated frontier-first, each on its own threshold, and a rung
+ * whose target is already the sticky model is skipped — post-2026-12-18
+ * configs set workhorse == strong, so a long GLM turn must not no-op-hop.
+ * The frontier rung also needs budget left this month (rule 3); when the cap
+ * blocks it, `capped` lets the caller record the note once per turn. */
+function escalationTarget(
+	stickyFull: string,
+	answers: number,
+	reason: string,
+	capNoted: boolean,
+): { target: string | null; capped: boolean } {
+	if (stickyFull === CONFIG!.models.auditor) return { target: null, capped: false }; // long judge turns are normal
+	let capped = false;
+	const frontier = CONFIG!.frontier;
+	if (frontier && frontier.afterRequests > 0 && stickyFull !== frontier.model && answers >= frontier.afterRequests) {
+		const maxRequestsPerMonth = Math.floor(frontier.budgetUsd / frontier.assumedCostPerRequestUsd);
+		if (frontierRequestsThisMonth(CONFIG!.logFile, frontier.model) < maxRequestsPerMonth) return { target: frontier.model, capped: false };
+		capped = true;
+		if (!capNoted) log({ reason, source: "state", note: "frontier budget cap reached" });
+	}
+	if (
+		CONFIG!.escalateAfterRequests > 0 &&
+		stickyFull !== CONFIG!.models.strong &&
+		stickyFull !== frontier?.model &&
+		answers >= CONFIG!.escalateAfterRequests
+	) return { target: CONFIG!.models.strong, capped };
+	return { target: null, capped };
+}
+
 function routeTo(
 	request: RouterRequest,
 	ctx: ExtensionContext,
@@ -472,6 +798,7 @@ function routeTo(
 			CONFIG!.models.strong,
 			CONFIG!.models.researcher,
 			...(CONFIG!.models.auditor ? [CONFIG!.models.auditor] : []),
+			...(CONFIG!.frontier ? [CONFIG!.frontier.model] : []),
 		];
 		const seen = new Set([fullId]);
 		for (const candidate of chain) {
@@ -516,34 +843,42 @@ export default function (pi: ExtensionAPI) {
 			if (request.reason !== "user" && sticky) {
 				// Turn-length escalation: a workhorse/researcher turn that keeps
 				// going is struggling (loops, repeated re-edits, failing retries).
-				// The strong model finishes it — one mid-turn cache miss beats an
-				// endless turn. Judge models (auditor) are exempt: long turns are
-				// normal for them. Past the switch, sticky keeps the turn on strong.
+				// The next rung finishes it — one mid-turn cache miss beats an
+				// endless turn. Past the switch, sticky keeps the turn there.
 				const stickyFull = sticky.model.provider + "/" + sticky.model.id;
-				const canEscalate = stickyFull !== CONFIG.models.strong && stickyFull !== CONFIG.models.auditor;
-				if (
-					CONFIG.escalateAfterRequests > 0 &&
-					canEscalate &&
-					answersThisTurn(request.messages) >= CONFIG.escalateAfterRequests
-				) {
+				const answers = answersThisTurn(request.messages);
+				const { target, capped } = escalationTarget(stickyFull, answers, request.reason, request.state?.frontierCapNoted === true);
+				// Record the cap once per turn so a capped marathon does not re-log it
+				// on every request; the fall-through itself is unchanged.
+				const cappedState = capped && request.state && !request.state.frontierCapNoted ? { ...request.state, frontierCapNoted: true } : request.state;
+				if (target) {
+					const threshold = CONFIG.frontier && target === CONFIG.frontier.model ? CONFIG.frontier.afterRequests : CONFIG.escalateAfterRequests;
 					log({
 						reason: request.reason,
 						source: "state",
-						routed: CONFIG.models.strong,
-						note: `turn hit ${answersThisTurn(request.messages)} requests on ${stickyFull}; escalating (escalateAfterRequests=${CONFIG.escalateAfterRequests})`,
+						routed: target,
+						note: `turn hit ${answers} requests on ${stickyFull}; escalating to ${target} (threshold ${threshold})`,
 					});
 					// Carry the switch into state: a steering message after the flip
-					// reuses state.model and must stay on the strong model.
-					const escalatedState = request.state ? { ...request.state, model: CONFIG.models.strong } : request.state;
-					return routeTo(request, ctx, CONFIG.models.strong, escalatedState, sticky.thinkingLevel ?? request.thinkingLevel);
+					// reuses state.model and must stay on the escalated model.
+					const escalatedState = request.state ? { ...request.state, model: target, ...(capped ? { frontierCapNoted: true } : {}) } : request.state;
+					return routeTo(request, ctx, target, escalatedState, sticky.thinkingLevel ?? request.thinkingLevel);
 				}
-				return routeTo(request, ctx, stickyFull, request.state, sticky.thinkingLevel ?? request.thinkingLevel);
+				return routeTo(request, ctx, stickyFull, cappedState, sticky.thinkingLevel ?? request.thinkingLevel);
 			}
 			// Steering mid-turn: reuse the turn's stored decision instead of paying
 			// another classification. Falls through when no state exists yet.
 			if (isSteering(request.messages) && request.state?.model) {
 				log({ reason: request.reason, source: "state", routed: request.state.model, pComplex: request.state.pComplex, pResearch: request.state.pResearch, pJudgment: request.state.pJudgment });
 				return routeTo(request, ctx, request.state.model);
+			}
+			// Deliberate escalation: `max` on a frontier-configured router goes
+			// straight to the frontier. The classifier is not asked — a human chose
+			// the expensive seat, and a verdict could never justify it on its own.
+			if (CONFIG.frontier && request.thinkingLevel === "max") {
+				const manualState: RouterState = { pComplex: null, pResearch: null, pJudgment: null, model: CONFIG.frontier.model, source: "state" };
+				log({ reason: request.reason, source: "state", routed: CONFIG.frontier.model, note: "manual frontier escalation" });
+				return routeTo(request, ctx, CONFIG.frontier.model, manualState);
 			}
 			// New user message: the decision model judges the work. A selected
 			// high/max/xhigh level counts as a deliberate escalation and overrides `standard`.
@@ -571,6 +906,22 @@ export default function (pi: ExtensionAPI) {
 							: CONFIG.models.workhorse;
 				source = "classifier";
 			}
+			// Session struggle memory: if this model already ran two or more long
+			// turns in this session (each user correction resets the per-turn
+			// counter, so the repeats are invisible to it), start the new turn on
+			// the strong model. Free tiers only; the frontier stays out of reach.
+			const struggle = verdict ? struggleRepeats(request.messages, CONFIG.escalateAfterRequests) : null;
+			let struggleNote: string | undefined;
+			if (
+				struggle &&
+				// Both sides are full "provider/model-id" strings: real assistant
+				// messages carry `message.model` that way, like the config does.
+				struggle.model === model &&
+				model !== CONFIG.models.strong
+			) {
+				struggleNote = `session struggle memory: ${struggle.count} long turns on ${model}`;
+				model = CONFIG.models.strong;
+			}
 			const state: RouterState = {
 				pComplex: verdict?.pComplex ?? null,
 				pResearch: verdict?.pResearch ?? null,
@@ -587,6 +938,7 @@ export default function (pi: ExtensionAPI) {
 				pResearch: state.pResearch,
 				pJudgment: state.pJudgment,
 				promptChars: lastUserText(request.messages).length,
+				...(struggleNote ? { note: struggleNote } : {}),
 			});
 			return routeTo(request, ctx, model, state);
 		},

@@ -5,7 +5,14 @@
 		"workhorse": "anthropic/claude-haiku-4-5",
 		"strong": "anthropic/claude-sonnet-4-5",
 		"researcher": "anthropic/claude-sonnet-4-5",
-		"auditor": "anthropic/claude-opus-4-5"
+		"auditor": "anthropic/claude-sonnet-4-5"
+	},
+	"frontier": {
+		"$comment": "Optional paid tier, normally your strongest and most expensive model. Two rules reach it in normal operation — struggle (afterRequests answers in one turn) or a deliberate max selection — plus the last-resort catalog rescue when every free tier is gone (ungated but counted); capped at floor(budgetUsd / assumedCostPerRequestUsd) routes per UTC month. Keep frontier.model distinct from models.auditor — the budget counts routes by id. Delete the whole block to stay free-only.",
+		"model": "anthropic/claude-opus-4-5",
+		"afterRequests": 50,
+		"budgetUsd": 300,
+		"assumedCostPerRequestUsd": 2
 	},
 	"classifier": {
 		"url": "http://127.0.0.1:8000/v1/systemone",

@@ -18,9 +18,10 @@ demanding and an audit goes to your strong model; a prompt that is both an audit
 and research (e.g. "verify this research summary against current sources") goes
 to the auditor. A high/max/xhigh selection wins over everything — it also
 suppresses the audit and research routes — so Ctrl+P always lands on the strong
-model.
-- thinking level `high`/`max` (and `xhigh`, where providers use it) always forces the strong model —
-  Ctrl+P stays a manual escalation, even when the classifier is down
+model (on a router with a `frontier` block, `max` lands on the frontier seat
+instead; see [Cost tier](#cost-tier)).
+- thinking level `high`/`max` (and `xhigh`, where providers use it) always forces an
+  escalation — Ctrl+P stays a manual escalation, even when the classifier is down
 
 Everything else is reliability plumbing so a classifier problem never breaks a turn:
 
@@ -39,6 +40,11 @@ Everything else is reliability plumbing so a classifier problem never breaks a t
   `turn hit N requests` note) and in pi's model display, and a new user message
   resets the count. Auditor (judge) models are exempt: long turns are normal for
   them.
+- **optional paid frontier**: with a `frontier` block configured, the rescue has
+  one more rung — a turn still going after `frontier.afterRequests` answers
+  (default 50) moves to the paid seat while the month's budget lasts, and
+  selecting level `max` goes there on demand. The classifier never picks it; see
+  [Cost tier](#cost-tier).
 - every decision is logged to a local JSONL file for later tuning
 
 All machine-specific configuration (your provider, model IDs, classifier key) lives
@@ -63,8 +69,9 @@ in `~/.pi/agent/auto-router.json` — never in this repo, no environment variabl
    ```
 
 3. Copy [config.example.json](config.example.json) to `~/.pi/agent/auto-router.json`
-   and set your `provider` and the three models (full `provider/model-id` strings,
-   as `pi --list-models` shows them).
+   and set your `provider` and the models you use (full `provider/model-id`
+   strings, as `pi --list-models` shows them); the researcher, auditor and
+   frontier tiers are optional.
 
 4. Restart Pi. `pi --list-models auto` must list `auto` under your provider.
 
@@ -147,12 +154,51 @@ may fail once right after boot or idle — rerun before concluding the config is
 | `classifier.timeoutMs` | `30000` | per-attempt timeout; timeouts are *not* retried |
 | `classifier.retries` | `1` | retries for transient HTTP failures (2 s backoff) |
 | `escalateAfterRequests` | `10` | promote a still-running workhorse/researcher turn to the strong model after this many model replies; `0` disables; auditor exempt |
+| `frontier.model` | *(unset)* | optional paid tier (`provider/model-id`); omit the whole block to stay free-only |
+| `frontier.afterRequests` | `50` | marathon backstop: move a turn still running after this many answers to the frontier model, budget permitting; `0` disables |
+| `frontier.budgetUsd` | `300` | monthly frontier budget |
+| `frontier.assumedCostPerRequestUsd` | `2` | assumed cost per frontier request; `budgetUsd / this` is the monthly request cap (default 150) |
 | `threshold` | `0.5` | route up when P(option) ≥ threshold |
 | `logFile` | `~/.pi/agent/auto-router.jsonl` | decision log; leading `~` expands |
 | `contextWindow` / `maxTokens` | 1M / 64K | shown before the first response; set `contextWindow` to the smallest window among your configured models |
 
 Design detail and the verification methodology: [doc/design.md](doc/design.md).
 Benchmark the classifier pairing yourself with [bench/bench-router.py](bench/bench-router.py).
+
+### Cost tier
+
+The `frontier` block adds one optional paid seat. Two rules reach it in normal
+operation, plus the last-resort catalog rescue (every free tier gone), which is
+ungated but counted:
+
+1. **Struggle backstop** — a turn still making requests after
+   `frontier.afterRequests` answers (default 50) moves to the frontier seat for
+   the rest of the turn, while the month's budget lasts. Auditor-routed turns are
+   exempt (long judge turns are normal), and a rung whose target is already the
+   sticky model is skipped.
+2. **Deliberate escalation** — selecting thinking level `max` on a
+   frontier-configured router starts the turn on the frontier seat and keeps it
+   there. The classifier is not asked: no verdict can justify the price.
+
+The cap is counted from the decision log itself: frontier routes in the current
+UTC month against `floor(budgetUsd / assumedCostPerRequestUsd)` requests (default
+150 — $300 at an assumed $2 per request). At the cap the automatic rung is
+skipped and logged once per turn (`frontier budget cap reached`); the turn stays
+on the free tiers, so routing never fails and never overspends silently. A manual
+`max` is not gated — a human can still escalate past the cap — but those routes
+count toward the same pool, as does the catalog rescue; counting both is what
+makes automatic spend stop first. Keep `frontier.model` distinct from
+`models.auditor` — the budget counts routes by id, so a shared seat would let
+audit traffic drain the frontier pool. Run
+`python3 scripts/frontier-spend.py --model '<frontier model id>'` for this
+month's usage; it prints the cap from `--budget-usd`/`--cost-per-request`
+(defaults 300 and 2 — pass your config values if you changed them).
+
+Subagent seats are pinned to physical models (see
+[settings.example.json](settings.example.json)), so `<provider>/auto` never
+routes them — the same pinning works for a frontier reviewer: point the
+`reviewer` role at the frontier model and every review runs there, deliberately
+and separately billed.
 
 If you use [pi-subagents](https://github.com/earendil-works/pi-subagents), also merge
 [settings.example.json](settings.example.json) under the top-level `"subagents"` key of
@@ -168,6 +214,8 @@ missing from the catalog, requests degrade to the next configured tier and log
 npm run typecheck   # tsc --strict against your installed pi types
 npm test            # steering + classifyTurn/routing unit tests
 npm run check:doc   # doc/design.md's embedded code matches the extension
+python3 scripts/frontier-spend.py --self-check   # spend report asserts
+python3 scripts/session-audit.py --self-check    # session metrics asserts
 ```
 
 ## Repository layout
@@ -181,6 +229,8 @@ bench/reference-results-*.json  # raw per-call data of the reference benchmark r
 bench/test-isSteering.mjs    # unit tests for steering detection
 bench/test-classifyTurn.mjs   # stub-fetch routing tests: escalation, fallback, degrade chain
 scripts/check-doc-sync.py    # verify doc/design.md's embedded code matches the extension
+scripts/frontier-spend.py    # this month's frontier routes from the decision log
+scripts/session-audit.py     # turn/bail-out/struggle/subagent metrics to calibrate the thresholds
 ```
 
 Apache-2.0. No secrets, model IDs, or endpoints are committed — everything

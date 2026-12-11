@@ -8,15 +8,19 @@
  *   continuations/retries             -> sticky: the model already answering this turn
  *                                        (a workhorse/researcher turn dragging on
  *                                        past escalateAfterRequests replies -> the
- *                                        strong model for the rest of the turn)
+ *                                        strong model for the rest of the turn;
+ *                                        past frontier.afterRequests -> the frontier,
+ *                                        while its monthly budget lasts)
  *   steering mid-turn                 -> reuse the turn's stored decision
  *   new user message                  -> a local Jev-style decision model (openjev)
  *                                          rates the work:
  *                                            web research + standard     -> researcher
  *                                            judgment/audit (when models.auditor
  *                                            is set) + not complex        -> auditor
- *                                            `complex` or high/max level -> strong
+ *                                            `complex` or high/max/xhigh level -> strong
  *                                            `standard` otherwise        -> workhorse
+ *                                          (level `max` with a configured frontier
+ *                                           skips the classifier and goes frontier)
  *   classifier unavailable            -> falls back to the thinking-level map
  *
  * The classifier speaks the TypeSafe System One protocol (`/v1/systemone`),
@@ -60,6 +64,15 @@ interface Config {
 	logFile: string;
 	contextWindow: number;
 	maxTokens: number;
+	/** Optional paid frontier tier: reachable only by struggle or deliberate
+	 * max selection, capped at a monthly request count. */
+	frontier?: {
+		model: string;
+		/** Promote to the frontier after this many answers in one turn (marathon backstop). 0 disables. */
+		afterRequests: number;
+		budgetUsd: number;
+		assumedCostPerRequestUsd: number;
+	};
 }
 
 /** Read ~/.pi/agent/auto-router.json over code defaults. Null when unusable. */
@@ -98,12 +111,39 @@ function loadConfig(): Config | null {
 			return null;
 		}
 	}
+	// The frontier tier is present only as a non-null object naming a
+	// "provider/model-id" model. Any other shape (null, {}, a bare string) means
+	// "no frontier tier": warn once and register, so a malformed optional block
+	// can never take the whole router offline.
+	const frontierValue = parsedObject.frontier;
+	const frontierObject = (typeof frontierValue === "object" && frontierValue !== null ? frontierValue : {}) as Record<string, unknown>;
+	const frontierModel = typeof frontierObject.model === "string" ? frontierObject.model : "";
+	const hasFrontier = frontierValue !== null && typeof frontierValue === "object" && frontierModel.includes("/");
+	if (frontierValue !== undefined && !hasFrontier) {
+		const shape =
+			frontierValue === null ? "null"
+				: Array.isArray(frontierValue) ? "an array"
+					: typeof frontierValue === "object" ? 'an object without a "provider/model-id" model'
+						: `a ${typeof frontierValue}`;
+		console.warn(`pi-auto-router: frontier in ${CONFIG_PATH} must be an object with a "model": "provider/model-id" string (got ${shape}) — ignoring the frontier tier.`);
+	}
 	if (!provider || !workhorse || !strong) {
 		console.warn(`pi-auto-router: ${CONFIG_PATH} needs non-empty provider, models.workhorse and models.strong — the virtual model is not registered.`);
 		return null;
 	}
 	const numberOr = (value: unknown, fallback: number, min: number, max: number): number =>
 		typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+	// Defaults calibrated 2026-12-11: 50 requests keeps the auto-rung to a
+	// marathon backstop (only 3.3% of historical turns reach it); $300/month at
+	// an assumed $2/request allows 150 frontier requests.
+	const frontier = hasFrontier
+		? {
+			model: frontierModel,
+			afterRequests: numberOr(frontierObject.afterRequests, 50, 0, 1_000),
+			budgetUsd: numberOr(frontierObject.budgetUsd, 300, 1, 10_000),
+			assumedCostPerRequestUsd: numberOr(frontierObject.assumedCostPerRequestUsd, 2, 0.01, 100),
+		}
+		: undefined;
 	return {
 		provider,
 		models: { workhorse, strong, researcher, ...(auditor ? { auditor } : {}) },
@@ -119,6 +159,7 @@ function loadConfig(): Config | null {
 		logFile: typeof parsedObject.logFile === "string" ? expandHome(parsedObject.logFile) : os.homedir() + "/.pi/agent/auto-router.jsonl",
 		contextWindow: Math.max(1, numberOr(parsedObject.contextWindow, 1_000_000, 1, 100_000_000)),
 		maxTokens: Math.max(1, numberOr(parsedObject.maxTokens, 65_536, 1, 10_000_000)),
+		...(frontier ? { frontier } : {}),
 	};
 }
 
@@ -131,6 +172,9 @@ interface RouterState {
 	pJudgment: number | null;
 	model: string;
 	source: "classifier" | "state" | "fallback";
+	/** Set once the frontier rung was blocked by the monthly cap, so a capped
+	 * marathon logs its note on the first blocked attempt only. */
+	frontierCapNoted?: boolean;
 }
 
 /** Classifier answers for a new user message. pJudgment is present only when
@@ -288,6 +332,86 @@ function findModel(fullId: string): { provider: string; id: string } {
 	return { provider: fullId.slice(0, slash), id: fullId.slice(slash + 1) };
 }
 
+/** Completed prior turns that ran long on one model. Each user correction
+ * resets the per-turn counter, so repeats are a session-level struggle signal.
+ * Reads only the conversation (no state, log or clock); the trailing new prompt
+ * is never counted because a turn closes at the next user message. Auditor turns
+ * are skipped: judgment work legitimately runs long, so two long audit turns must
+ * not shadow a workhorse/researcher that also struggled. */
+function struggleRepeats(messages: readonly Message[], threshold: number): { model: string; count: number } | null {
+	if (threshold < 1) return null; // follows escalateAfterRequests=0 (disabled)
+	const completed = new Map<string, number>();
+	let turn = new Map<string, number>();
+	for (const message of messages) {
+		if (message.role === "user") {
+			let longest: string | undefined;
+			for (const [model, answers] of turn) {
+				if (answers >= threshold && (longest === undefined || answers > turn.get(longest)!)) longest = model;
+			}
+			if (longest !== undefined) completed.set(longest, (completed.get(longest) ?? 0) + 1);
+			turn = new Map();
+		} else if (message.role === "assistant" && message.model && message.model !== CONFIG!.models.auditor) {
+			turn.set(message.model, (turn.get(message.model) ?? 0) + 1);
+		}
+	}
+	let found: { model: string; count: number } | null = null;
+	for (const [model, count] of completed) {
+		if (count >= 2 && (!found || count > found.count)) found = { model, count };
+	}
+	return found;
+}
+
+/** Frontier routes already logged this month. The decision log is the only
+ * budget state: a missing or unreadable log counts as no spend, malformed
+ * lines are skipped, and counting never throws into the turn. */
+function frontierRequestsThisMonth(logFile: string, frontierModel: string): number {
+	const month = new Date().toISOString().slice(0, 7);
+	let count = 0;
+	try {
+		for (const line of readSync(logFile, "utf8").split("\n")) {
+			try {
+				const entry = JSON.parse(line) as { ts?: unknown; routed?: unknown };
+				if (typeof entry.ts === "string" && entry.ts.startsWith(month) && entry.routed === frontierModel) count++;
+			} catch {
+				// truncated or hand-edited line: skip it
+			}
+		}
+	} catch {
+		return 0;
+	}
+	return count;
+}
+
+/** The model a long turn should switch to, or null to stay sticky.
+ * Rungs are evaluated frontier-first, each on its own threshold, and a rung
+ * whose target is already the sticky model is skipped — post-2026-12-18
+ * configs set workhorse == strong, so a long GLM turn must not no-op-hop.
+ * The frontier rung also needs budget left this month (rule 3); when the cap
+ * blocks it, `capped` lets the caller record the note once per turn. */
+function escalationTarget(
+	stickyFull: string,
+	answers: number,
+	reason: string,
+	capNoted: boolean,
+): { target: string | null; capped: boolean } {
+	if (stickyFull === CONFIG!.models.auditor) return { target: null, capped: false }; // long judge turns are normal
+	let capped = false;
+	const frontier = CONFIG!.frontier;
+	if (frontier && frontier.afterRequests > 0 && stickyFull !== frontier.model && answers >= frontier.afterRequests) {
+		const maxRequestsPerMonth = Math.floor(frontier.budgetUsd / frontier.assumedCostPerRequestUsd);
+		if (frontierRequestsThisMonth(CONFIG!.logFile, frontier.model) < maxRequestsPerMonth) return { target: frontier.model, capped: false };
+		capped = true;
+		if (!capNoted) log({ reason, source: "state", note: "frontier budget cap reached" });
+	}
+	if (
+		CONFIG!.escalateAfterRequests > 0 &&
+		stickyFull !== CONFIG!.models.strong &&
+		stickyFull !== frontier?.model &&
+		answers >= CONFIG!.escalateAfterRequests
+	) return { target: CONFIG!.models.strong, capped };
+	return { target: null, capped };
+}
+
 function routeTo(
 	request: RouterRequest,
 	ctx: ExtensionContext,
@@ -305,6 +429,7 @@ function routeTo(
 			CONFIG!.models.strong,
 			CONFIG!.models.researcher,
 			...(CONFIG!.models.auditor ? [CONFIG!.models.auditor] : []),
+			...(CONFIG!.frontier ? [CONFIG!.frontier.model] : []),
 		];
 		const seen = new Set([fullId]);
 		for (const candidate of chain) {
@@ -349,34 +474,42 @@ export default function (pi: ExtensionAPI) {
 			if (request.reason !== "user" && sticky) {
 				// Turn-length escalation: a workhorse/researcher turn that keeps
 				// going is struggling (loops, repeated re-edits, failing retries).
-				// The strong model finishes it — one mid-turn cache miss beats an
-				// endless turn. Judge models (auditor) are exempt: long turns are
-				// normal for them. Past the switch, sticky keeps the turn on strong.
+				// The next rung finishes it — one mid-turn cache miss beats an
+				// endless turn. Past the switch, sticky keeps the turn there.
 				const stickyFull = sticky.model.provider + "/" + sticky.model.id;
-				const canEscalate = stickyFull !== CONFIG.models.strong && stickyFull !== CONFIG.models.auditor;
-				if (
-					CONFIG.escalateAfterRequests > 0 &&
-					canEscalate &&
-					answersThisTurn(request.messages) >= CONFIG.escalateAfterRequests
-				) {
+				const answers = answersThisTurn(request.messages);
+				const { target, capped } = escalationTarget(stickyFull, answers, request.reason, request.state?.frontierCapNoted === true);
+				// Record the cap once per turn so a capped marathon does not re-log it
+				// on every request; the fall-through itself is unchanged.
+				const cappedState = capped && request.state && !request.state.frontierCapNoted ? { ...request.state, frontierCapNoted: true } : request.state;
+				if (target) {
+					const threshold = CONFIG.frontier && target === CONFIG.frontier.model ? CONFIG.frontier.afterRequests : CONFIG.escalateAfterRequests;
 					log({
 						reason: request.reason,
 						source: "state",
-						routed: CONFIG.models.strong,
-						note: `turn hit ${answersThisTurn(request.messages)} requests on ${stickyFull}; escalating (escalateAfterRequests=${CONFIG.escalateAfterRequests})`,
+						routed: target,
+						note: `turn hit ${answers} requests on ${stickyFull}; escalating to ${target} (threshold ${threshold})`,
 					});
 					// Carry the switch into state: a steering message after the flip
-					// reuses state.model and must stay on the strong model.
-					const escalatedState = request.state ? { ...request.state, model: CONFIG.models.strong } : request.state;
-					return routeTo(request, ctx, CONFIG.models.strong, escalatedState, sticky.thinkingLevel ?? request.thinkingLevel);
+					// reuses state.model and must stay on the escalated model.
+					const escalatedState = request.state ? { ...request.state, model: target, ...(capped ? { frontierCapNoted: true } : {}) } : request.state;
+					return routeTo(request, ctx, target, escalatedState, sticky.thinkingLevel ?? request.thinkingLevel);
 				}
-				return routeTo(request, ctx, stickyFull, request.state, sticky.thinkingLevel ?? request.thinkingLevel);
+				return routeTo(request, ctx, stickyFull, cappedState, sticky.thinkingLevel ?? request.thinkingLevel);
 			}
 			// Steering mid-turn: reuse the turn's stored decision instead of paying
 			// another classification. Falls through when no state exists yet.
 			if (isSteering(request.messages) && request.state?.model) {
 				log({ reason: request.reason, source: "state", routed: request.state.model, pComplex: request.state.pComplex, pResearch: request.state.pResearch, pJudgment: request.state.pJudgment });
 				return routeTo(request, ctx, request.state.model);
+			}
+			// Deliberate escalation: `max` on a frontier-configured router goes
+			// straight to the frontier. The classifier is not asked — a human chose
+			// the expensive seat, and a verdict could never justify it on its own.
+			if (CONFIG.frontier && request.thinkingLevel === "max") {
+				const manualState: RouterState = { pComplex: null, pResearch: null, pJudgment: null, model: CONFIG.frontier.model, source: "state" };
+				log({ reason: request.reason, source: "state", routed: CONFIG.frontier.model, note: "manual frontier escalation" });
+				return routeTo(request, ctx, CONFIG.frontier.model, manualState);
 			}
 			// New user message: the decision model judges the work. A selected
 			// high/max/xhigh level counts as a deliberate escalation and overrides `standard`.
@@ -404,6 +537,22 @@ export default function (pi: ExtensionAPI) {
 							: CONFIG.models.workhorse;
 				source = "classifier";
 			}
+			// Session struggle memory: if this model already ran two or more long
+			// turns in this session (each user correction resets the per-turn
+			// counter, so the repeats are invisible to it), start the new turn on
+			// the strong model. Free tiers only; the frontier stays out of reach.
+			const struggle = verdict ? struggleRepeats(request.messages, CONFIG.escalateAfterRequests) : null;
+			let struggleNote: string | undefined;
+			if (
+				struggle &&
+				// Both sides are full "provider/model-id" strings: real assistant
+				// messages carry `message.model` that way, like the config does.
+				struggle.model === model &&
+				model !== CONFIG.models.strong
+			) {
+				struggleNote = `session struggle memory: ${struggle.count} long turns on ${model}`;
+				model = CONFIG.models.strong;
+			}
 			const state: RouterState = {
 				pComplex: verdict?.pComplex ?? null,
 				pResearch: verdict?.pResearch ?? null,
@@ -420,6 +569,7 @@ export default function (pi: ExtensionAPI) {
 				pResearch: state.pResearch,
 				pJudgment: state.pJudgment,
 				promptChars: lastUserText(request.messages).length,
+				...(struggleNote ? { note: struggleNote } : {}),
 			});
 			return routeTo(request, ctx, model, state);
 		},
