@@ -9,6 +9,8 @@ on macOS or [llama.cpp](https://llama.app) ≥ 0.6.0 on Linux, on your own machi
 
 - demanding work → your **strong** model
 - web-research work → your **researcher** model
+- evaluation/audit/verification work → your **auditor** model (optional; omit the
+  config entry and such prompts go to the workhorse)
 - everything else → your **workhorse** model
 - thinking level `high`/`max` (and `xhigh`, where providers use it) always forces the strong model —
   Ctrl+P stays a manual escalation, even when the classifier is down
@@ -119,6 +121,7 @@ may fail once right after boot or idle — rerun before concluding the config is
 | `models.workhorse` | *(required)* | `provider/model-id` for ordinary work, compaction, and fallbacks |
 | `models.strong` | *(required)* | backend for `complex` and high/max escalations |
 | `models.researcher` | = workhorse | backend for non-complex web-research prompts |
+| `models.auditor` | *(unset)* | optional judgment/audit tier; when set, the classifier also asks a judgment question |
 | `classifier.url` | `http://127.0.0.1:8000/v1/systemone` | decision-model endpoint (System One protocol) |
 | `classifier.model` | `OpenJev-Flash-9B-MLX-4bit` | model ID the endpoint expects |
 | `classifier.key` | `""` | Bearer token; empty sends no auth header |
@@ -130,6 +133,15 @@ may fail once right after boot or idle — rerun before concluding the config is
 
 Design detail and the verification methodology: [doc/design.md](doc/design.md).
 Benchmark the classifier pairing yourself with [bench/bench-router.py](bench/bench-router.py).
+
+If you use [pi-subagents](https://github.com/earendil-works/pi-subagents), also merge
+[settings.example.json](settings.example.json) under the top-level `"subagents"` key of
+`~/.pi/agent/settings.json`: it pins subagent roles (including the `evidence-auditor`
+judge seat) to models by measured strength.
+
+A model leaving your gateway does not break routing: when a configured model is
+missing from the catalog, requests degrade to the next configured tier and log
+`source: "fallback"` with the note — update your config at leisure.
 
 ```bash
 npm run typecheck   # tsc --strict against your installed pi types

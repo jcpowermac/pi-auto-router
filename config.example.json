@@ -4,7 +4,8 @@
 	"models": {
 		"workhorse": "anthropic/claude-haiku-4-5",
 		"strong": "anthropic/claude-sonnet-4-5",
-		"researcher": "anthropic/claude-sonnet-4-5"
+		"researcher": "anthropic/claude-sonnet-4-5",
+		"auditor": "anthropic/claude-opus-4-5"
 	},
 	"classifier": {
 		"url": "http://127.0.0.1:8000/v1/systemone",

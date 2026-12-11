@@ -1,0 +1,13 @@
+{
+	"$comment": "Optional: merge under the top-level \"subagents\" key of ~/.pi/agent/settings.json. Requires the pi-subagents package (see https://github.com/earendil-works/pi-subagents). Pins subagent roles to models by measured strength: the judge/audit seat goes to a knowledge/judgment model, not your best coder. All ids are full provider/model-id strings as pi --list-models shows them.",
+	"defaultModel": "your-gateway/your-default-coding-model",
+	"maxThinking": "high",
+	"agentOverrides": {
+		"evidence-auditor": { "model": "your-gateway/your-judge-model", "thinking": "high" },
+		"reviewer": { "model": "your-gateway/your-strongest-coding-model", "thinking": "high" },
+		"oracle": { "model": "your-gateway/your-strongest-coding-model", "thinking": "high" },
+		"researcher": { "model": "your-gateway/your-research-model", "thinking": "medium" },
+		"scout": { "model": "your-gateway/your-fast-model", "thinking": "low" },
+		"worker": { "model": "your-gateway/your-default-coding-model", "thinking": "high" }
+	}
+}

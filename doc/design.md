@@ -15,12 +15,20 @@ physical model plus a thinking level.
 | `direct` (compaction summaries, `streamSimple`) | workhorse | needs fidelity, not a router guess; a bad compaction silently loses context |
 | `continuation` / `retry` | the model already answering (or that failed) | switching mid-turn discards prompt caches and thinking signatures |
 | steering mid-turn | the turn's stored decision | a second classification costs latency and the turn already has context |
-| new user message | classifier verdict: complex → strong, web-research-and-not-complex → researcher, else workhorse | the classifier predicts work type better than the user's last level choice |
+| new user message | classifier verdict: complex → strong, judgment-and-not-complex → auditor (when configured), web-research-and-not-complex → researcher, else workhorse | the classifier predicts work type better than the user's last level choice |
 | classifier unavailable | thinking-level map (`low`/`medium` → workhorse, `high`/`max`/`xhigh` → strong) | routing must never fail a turn |
 
 Selected level `high`/`max` (and `xhigh` for providers using it) always forces the
-strong model — Ctrl+P remains a deliberate escalation. A prompt classified both
-complex and web-research goes to the strong model, not the researcher.
+strong model — Ctrl+P remains a deliberate escalation. Precedence among classifier
+verdicts: complex > judgment > research > workhorse. A judgment request that is
+also complex goes to the strong model; judgment beats research so audit requests
+do not land on the research model. The judgment question is sent only when
+`models.auditor` is configured; without it, judgment prompts go to the workhorse.
+
+When a configured model is missing from the catalog (a model can leave a
+gateway), `routeTo` walks the configured tiers — workhorse, strong, researcher,
+then auditor — and only throws when *all* are gone, which is the single
+deliberate throw inside `route()`.
 
 ## State model
 
@@ -162,8 +170,14 @@ function expandHome(path: string): string {
 interface Config {
 	/** Provider under which the virtual model is listed, e.g. your gateway provider. */
 	provider: string;
-	/** Full "provider/model-id" strings for the three routing tiers. */
-	models: { workhorse: string; strong: string; researcher: string };
+	/** Full "provider/model-id" strings for the routing tiers. */
+	models: {
+		workhorse: string;
+		strong: string;
+		researcher: string;
+		/** Optional judgment/audit tier; omit to route such prompts to the workhorse. */
+		auditor?: string;
+	};
 	classifier: { url: string; model: string; key: string; timeoutMs: number; retries: number };
 	/** Route up when P(option) is at least this. */
 	threshold: number;
@@ -199,9 +213,10 @@ function loadConfig(): Config | null {
 	const workhorse = typeof models.workhorse === "string" ? models.workhorse : "";
 	const strong = typeof models.strong === "string" ? models.strong : "";
 	const researcher = typeof models.researcher === "string" ? models.researcher : workhorse;
+	const auditor = typeof models.auditor === "string" ? models.auditor : undefined;
 	// findModel splits at the first "/", so a config id without one would make
 	// every request throw. Validate the shape here, once, at the trust boundary.
-	for (const id of [workhorse, strong, researcher]) {
+	for (const id of [workhorse, strong, researcher, ...(auditor ? [auditor] : [])]) {
 		if (!id.includes("/")) {
 			console.warn(`pi-auto-router: model ids in ${CONFIG_PATH} must be "provider/model-id" (got "${id}") — the virtual model is not registered.`);
 			return null;
@@ -215,7 +230,7 @@ function loadConfig(): Config | null {
 		typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
 	return {
 		provider,
-		models: { workhorse, strong, researcher },
+		models: { workhorse, strong, researcher, ...(auditor ? { auditor } : {}) },
 		classifier: {
 			url: typeof classifier.url === "string" ? classifier.url : "http://127.0.0.1:8000/v1/systemone",
 			model: typeof classifier.model === "string" ? classifier.model : "OpenJev-Flash-9B-MLX-4bit",
@@ -236,8 +251,17 @@ const CONFIG = loadConfig();
 interface RouterState {
 	pComplex: number | null;
 	pResearch: number | null;
+	pJudgment: number | null;
 	model: string;
 	source: "classifier" | "state" | "fallback";
+}
+
+/** Classifier answers for a new user message. pJudgment is present only when
+ * an auditor tier is configured. */
+interface Verdict {
+	pComplex: number;
+	pResearch: number;
+	pJudgment?: number;
 }
 type RouterRequest = ModelRouteRequest<RouterState>;
 
@@ -304,13 +328,25 @@ async function classifyOnce(prompt: string, signal: AbortSignal | undefined): Pr
 						web_research: "The work needs searching the web, external docs, or references outside the session",
 					},
 				},
+				...(CONFIG!.models.auditor
+					? {
+						judgment: {
+							type: "choice",
+							instructions: "Does the work in `prompt` ask for evaluation, verification, or judgment of existing content, answers, or claims?",
+							criteria: {
+								do_work: "The prompt asks to build, fix, explain, or research something",
+								judgment: "The prompt asks to evaluate, verify, audit, or judge existing work, answers, or claims",
+							},
+						},
+					}
+					: {}),
 			},
 		}),
 	});
 }
 
-/** Classify the new user message: complexity plus web-research need. Null when unavailable. */
-async function classifyTurn(request: RouterRequest): Promise<{ pComplex: number; pResearch: number } | null> {
+/** Classify the new user message. Null when unavailable. */
+async function classifyTurn(request: RouterRequest): Promise<Verdict | null> {
 	const prompt = lastUserText(request.messages).slice(0, 16_000);
 	if (!prompt) return null;
 	for (let attempt = 0; ; attempt++) {
@@ -323,11 +359,18 @@ async function classifyTurn(request: RouterRequest): Promise<{ pComplex: number;
 					answers?: {
 						complexity?: { probabilities?: { complex?: number } };
 						research?: { probabilities?: { web_research?: number } };
+						judgment?: { probabilities?: { judgment?: number } };
 					};
 				};
 				const pComplex = body.answers?.complexity?.probabilities?.complex;
 				const pResearch = body.answers?.research?.probabilities?.web_research;
-				if (pComplex !== undefined && pResearch !== undefined) return { pComplex, pResearch };
+				const pJudgment = body.answers?.judgment?.probabilities?.judgment;
+				// The judgment question is sent only when an auditor tier exists, so a
+				// missing answer there is a malformed body worth one retry, not a verdict.
+				if (CONFIG!.models.auditor && pJudgment === undefined) continue;
+				if (pComplex !== undefined && pResearch !== undefined) {
+					return { pComplex, pResearch, ...(pJudgment !== undefined ? { pJudgment } : {}) };
+				}
 			}
 		} catch {
 			return null; // abort or timeout: do not hammer a stuck server
@@ -353,16 +396,30 @@ function routeTo(
 	const target = findModel(fullId);
 	let model = ctx.modelRegistry.find(target.provider, target.id);
 	if (!model) {
-		// A missing catalog entry must not fail the turn; degrade to the workhorse.
-		const fallback = findModel(CONFIG!.models.workhorse);
-		model = ctx.modelRegistry.find(fallback.provider, fallback.id);
-		if (!model) {
-			// Even the workhorse is gone: there is no honest route left. This is the
-			// single deliberate throw inside route() (documented in doc/design.md).
-			throw new Error(`pi-auto-router: neither "${fullId}" nor the workhorse is in the catalog`);
+		// A missing catalog entry must not fail the turn (models can leave a
+		// gateway). Try every configured tier in order before giving up.
+		const chain = [
+			CONFIG!.models.workhorse,
+			CONFIG!.models.strong,
+			CONFIG!.models.researcher,
+			...(CONFIG!.models.auditor ? [CONFIG!.models.auditor] : []),
+		];
+		const seen = new Set([fullId]);
+		for (const candidate of chain) {
+			if (seen.has(candidate)) continue;
+			seen.add(candidate);
+			const c = findModel(candidate);
+			model = ctx.modelRegistry.find(c.provider, c.id);
+			if (model) break;
 		}
-		log({ reason: request.reason, source: "fallback", routed: CONFIG!.models.workhorse, note: `model ${fullId} not in catalog` });
-		console.warn(`pi-auto-router: model ${fullId} not in catalog; routing to the workhorse.`);
+		if (!model) {
+			// No configured model is in the catalog: there is no honest route left.
+			// This is the single deliberate throw inside route() (see doc/design.md).
+			throw new Error(`pi-auto-router: "${fullId}" and every configured fallback are gone from the catalog`);
+		}
+		const routed = model.provider + "/" + model.id;
+		log({ reason: request.reason, source: "fallback", routed, note: `model ${fullId} not in catalog` });
+		console.warn(`pi-auto-router: model ${fullId} not in catalog; routing to ${routed}.`);
 	}
 	// Return the state unchanged so it survives continuations; Pi stores returned objects only.
 	return { model, thinkingLevel, state: state ?? request.state };
@@ -407,12 +464,38 @@ export default function (pi: ExtensionAPI) {
 				source = "fallback";
 			} else {
 				const complex = verdict.pComplex >= CONFIG.threshold || escalated;
-				const research = verdict.pResearch >= CONFIG.threshold && !complex;
-				model = research ? CONFIG.models.researcher : complex ? CONFIG.models.strong : CONFIG.models.workhorse;
+				// Precedence: complex > judgment > research > workhorse. Judgment and
+				// research both lose to complex; judgment beats research so an audit
+				// request does not land on the research model.
+				const judgment =
+					verdict.pJudgment !== undefined && verdict.pJudgment >= CONFIG.threshold && !complex && !!CONFIG.models.auditor;
+				const research = verdict.pResearch >= CONFIG.threshold && !complex && !judgment;
+				model = judgment
+					? CONFIG.models.auditor ?? CONFIG.models.workhorse
+					: research
+						? CONFIG.models.researcher
+						: complex
+							? CONFIG.models.strong
+							: CONFIG.models.workhorse;
 				source = "classifier";
 			}
-			const state: RouterState = { pComplex: verdict?.pComplex ?? null, pResearch: verdict?.pResearch ?? null, model, source };
-			log({ reason: request.reason, source, routed: model, escalated, pComplex: state.pComplex, pResearch: state.pResearch, promptChars: lastUserText(request.messages).length });
+			const state: RouterState = {
+				pComplex: verdict?.pComplex ?? null,
+				pResearch: verdict?.pResearch ?? null,
+				pJudgment: verdict?.pJudgment ?? null,
+				model,
+				source,
+			};
+			log({
+				reason: request.reason,
+				source,
+				routed: model,
+				escalated,
+				pComplex: state.pComplex,
+				pResearch: state.pResearch,
+				pJudgment: state.pJudgment,
+				promptChars: lastUserText(request.messages).length,
+			});
 			return routeTo(request, ctx, model, state);
 		},
 	});
