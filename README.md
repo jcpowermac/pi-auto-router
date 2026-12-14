@@ -217,7 +217,22 @@ npm test            # steering + classifyTurn/routing unit tests
 npm run check:doc   # doc/design.md's embedded code matches the extension
 python3 scripts/frontier-spend.py --self-check   # spend report asserts
 python3 scripts/session-audit.py --self-check    # session metrics asserts
+python3 scripts/judge.py --self-check            # answer-judge asserts
 ```
+
+### Judging candidate answers (best-of-N)
+
+`scripts/judge.py` scores adjacent pairs of candidate answers with the same
+local classifier — one `better: a|b|tie` question plus a `confidence` question
+per pair, no tokens generated — and prints per-pair probabilities and the
+verdict; ties and low-confidence pairs count as ties.
+
+```bash
+python3 scripts/judge.py --task "Summarize the migration plan." --answer a.txt --answer b.txt
+```
+
+To wire it as a council/subagent judge, have the reviewing agent shell out to
+this script and gate on the `verdict:` line instead of writing its own critique.
 
 ## Repository layout
 
@@ -232,6 +247,7 @@ bench/test-classifyTurn.mjs   # stub-fetch routing tests: escalation, fallback, 
 scripts/check-doc-sync.py    # verify doc/design.md's embedded code matches the extension
 scripts/frontier-spend.py    # this month's frontier routes from the decision log
 scripts/session-audit.py     # turn/bail-out/struggle/subagent metrics to calibrate the thresholds
+scripts/judge.py             # best-of-N answer judging via the local classifier
 ```
 
 Apache-2.0. No secrets, model IDs, or endpoints are committed — everything
