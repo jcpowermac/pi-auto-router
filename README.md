@@ -72,6 +72,12 @@ in `~/.pi/agent/auto-router.json` — never in this repo, no environment variabl
    `.../extensions/risk-gate.ts` the same way, **only if** your config carries a
    `riskGate` block. Without one it registers nothing and Pi runs unchanged.
 
+   Optionally, add or symlink `.../extensions/classifier-provider.ts` the same
+   way to register your Jev-like `/v1/systemone` classifier as a pi provider.
+   That lets registry-first consumers (e.g. `models.classify()` from a
+   subagent) reach the same decision model without a direct HTTP client; the
+   router itself talks to the endpoint directly and works without it.
+
 3. Copy [config.example.json](config.example.json) to `~/.pi/agent/auto-router.json`
    and set your `provider` and the models you use (full `provider/model-id`
    strings, as `pi --list-models` shows them); the researcher, auditor and
@@ -174,6 +180,8 @@ may fail once right after boot or idle — rerun before concluding the config is
 | `riskGate.onClassifierDown` | `"allow"` | fallback when the classifier is unavailable or a gate check hits its 2 s timeout: `"allow"` or `"confirm"` |
 | `tags.enabled` | *(unset)* | optional multi-label guardrail tags, answered in the same classifier pass and logged per fresh turn (see [doc/design.md](doc/design.md)); delete the block to disable |
 | `tags.list` | *(unset)* | tag names to ask; known: `touches_auth`, `touches_database`, `touches_deploy`, `security_sensitive`, `docs_only`. Unknown names are dropped with one warning; a missing answer logs `unknown` instead of failing the turn |
+| `loopGate.enabled` | *(unset)* | optional mid-turn loop check; delete the block or set `false` to disable. After `loopGate.afterRequests` (default 12) answers in a turn — or `loopGate.afterErrors` (default 2) failed tool results, whichever first — the classifier reads a short turn trace and answers progressing-or-looping; P(looping) ≥ `loopGate.threshold` (default 0.7) moves the turn to the strong model. A verdict buys `loopGate.cooldownRequests` (default 6) answers before the next check; an outage stays sticky |
+| `stickySession.enabled` | *(unset)* | optional session stickiness; delete the block or set `false` to disable. On a fresh, non-escalated turn with a previous model in state, the same classifier pass answers a topic-pivot question; P(new_topic) < `stickySession.pivotThreshold` (default 0.6) keeps the previous turn's model (preserving its prompt cache), unless the verdict is complex and the kept model is the workhorse |
 
 Design detail and the verification methodology: [doc/design.md](doc/design.md).
 Benchmark the classifier pairing yourself with [bench/bench-router.py](bench/bench-router.py).
@@ -225,7 +233,7 @@ missing from the catalog, requests degrade to the next configured tier and log
 
 ```bash
 npm run typecheck   # tsc --strict against your installed pi types
-npm test            # steering + classifyTurn/routing unit tests
+npm test            # unit tests: routing, risk gate, classifier provider, triage, review gate (+ python self-checks)
 npm run check:doc   # doc/design.md's embedded code matches the extension
 python3 scripts/frontier-spend.py --self-check   # spend report asserts
 python3 scripts/session-audit.py --self-check    # session metrics asserts
@@ -246,21 +254,70 @@ python3 scripts/judge.py --task "Summarize the migration plan." --answer a.txt -
 To wire it as a council/subagent judge, have the reviewing agent shell out to
 this script and gate on the `verdict:` line instead of writing its own critique.
 
+`scripts/review-gate.mjs judge` is the dependency-free JS port of the same
+idea for pi-subagents review flows, with one addition: **position debiasing**.
+Every adjacent pair is asked twice — (A,B) and (B,A) — and the probabilities
+are averaged per side, so a classifier's "always pick the first answer" bias
+cancels out; a side wins only when the averaged P(sure) ≥ 0.6 and its debiased
+probability beats both the opponent and `tie`.
+
+```bash
+node scripts/review-gate.mjs judge --task "Summarize the migration plan." --candidate a.txt --candidate b.txt
+```
+
+### Gating a review loop (review-gate.mjs)
+
+`scripts/review-gate.mjs review` classifies a reviewer's verdict on a diff and
+says whether to rerun the worker. It truncates the diff to 4 000 chars (head)
+and the review output to 8 000 chars (tail), asks one `ship|minor_nits_only|
+blocking_defect` question, and prints `{ action, verdict, pBlocking, pNits,
+pShip }`. `action` is `rerun_worker` iff the classifier stopped cleanly and
+P(blocking_defect) ≥ `--threshold` (default 0.6); on any classifier failure you
+get `{ action: "error", errorMessage }` and decide explicitly. `--review -`
+reads the review from stdin.
+
+```bash
+node scripts/review-gate.mjs review --review review.txt --diff my.diff | jq -r .action
+```
+
+### Noise-gate batch triage (codemode-triage.mjs)
+
+`scripts/codemode-triage.mjs` pushes noisy batches through the same classifier
+and keeps only what a developer should read: CI failure logs (`prow`), review
+comments (`reviews`), or retrieved passages (`passages`). Usable as a library
+(`triageProwLogs`, `triageReviewComments`, `filterPassages` — pass any
+`(context) => Promise<ClassifierResult>`, e.g. `models.classify`) or as a CLI;
+a batch never fails because one item did — failures are counted, not thrown.
+
+```bash
+node scripts/codemode-triage.mjs --mode prow --input ci-failures.json
+```
+
+Both scripts read url/model/key from the `classifier` block of
+`~/.pi/agent/auto-router.json` (overridable with `--url/--model/--key`), so any
+Jev-like `/v1/systemone` server works — macOS, Linux, or remote.
+
 ## Repository layout
 
 ```
 extensions/auto-router.ts    # the virtual-model extension (deploy via symlink/settings)
 extensions/risk-gate.ts      # optional tool-call risk gate (sibling extension, same config file)
+extensions/classifier-provider.ts  # optional: register the classifier as a pi provider (models.classify)
 config.example.json          # copy to ~/.pi/agent/auto-router.json and edit
 doc/design.md                # design record and verification methodology
 bench/bench-router.py        # compare two decision models as this router's classifier
 bench/reference-results-*.json  # raw per-call data of the reference benchmark run
 bench/test-isSteering.mjs    # unit tests for steering detection
 bench/test-classifyTurn.mjs   # stub-fetch routing tests: escalation, fallback, degrade chain
+bench/test-classifierProvider.mjs  # unit tests for the classifier provider registration
+bench/test-codemodeTriage.mjs  # unit tests for the batch triage noise gates
+bench/test-reviewGate.mjs    # unit tests for the review-loop gate and the debiased judge
 scripts/check-doc-sync.py    # verify doc/design.md's embedded code matches the extension
 scripts/frontier-spend.py    # this month's frontier routes from the decision log
 scripts/session-audit.py     # turn/bail-out/struggle/subagent metrics to calibrate the thresholds
 scripts/judge.py             # best-of-N answer judging via the local classifier
+scripts/codemode-triage.mjs  # noise-gate batch triage: CI logs, review comments, passages
+scripts/review-gate.mjs      # pi-subagents review-loop gate + position-debiased pairwise judge
 ```
 
 Apache-2.0. No secrets, model IDs, or endpoints are committed — everything
