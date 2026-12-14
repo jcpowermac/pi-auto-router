@@ -74,7 +74,16 @@ def ask(model, task, a, b):
         headers["Authorization"] = f"Bearer {KEY}"
     req = urllib.request.Request(URL, data=body, headers=headers)
     with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-        out = json.load(r)
+        return parse_body(r.read())
+
+
+def parse_body(raw):
+    """Decode a /v1/systemone body: a non-JSON 200 (HTML error page, truncated
+    stream) becomes JudgeError instead of a JSONDecodeError traceback."""
+    try:
+        out = json.loads(raw)
+    except ValueError as error:
+        raise JudgeError(f"malformed classifier body: {error}")
     return parse_probs(out)
 
 
@@ -119,8 +128,8 @@ def judge(task, answers, model, names):
 
 
 def self_check(model):
-    """Two assertions against the live classifier: a clearly-better answer wins;
-    a malformed response is rejected as JudgeError (the CLI's exit-1 path)."""
+    """Assertions against the live classifier: a clearly-better answer wins;
+    malformed and non-JSON bodies are rejected as JudgeError (the CLI's exit-1 path)."""
     task = "Reply with the number of days in a week, as a single digit."
     answers = ["7", "I have no idea, it depends on the calendar."]
     try:
@@ -137,6 +146,13 @@ def self_check(model):
         pass
     else:
         return "self-check failed: malformed response accepted without JudgeError"
+    # a 200 with a non-JSON body (e.g. an HTML error page) must also become JudgeError
+    try:
+        parse_body(b"<html>err</html>")
+    except JudgeError:
+        pass
+    else:
+        return "self-check failed: non-JSON body accepted without JudgeError"
     print("self-check passed: better answer wins, malformed response rejected")
     return 0
 
@@ -159,7 +175,7 @@ def main():
     for path in args.answer:
         try:
             answers.append(Path(path).read_text())
-        except OSError as error:
+        except (OSError, UnicodeDecodeError) as error:
             sys.exit(f"judge: cannot read {path}: {error}")
     winner = judge(args.task, answers, args.model, args.answer)
     print(f"verdict: {args.answer[winner] if winner is not None else 'tie'}")
