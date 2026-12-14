@@ -13,6 +13,10 @@ Four analyses over a Pi sessions directory (`~/.pi/agent/sessions` by default):
 4. Subagents — answer counts per subagent run (review-seat length) and whether
                any run used the routed virtual model.
 
+`--dump-turns PATH` skips the analyses and writes one `{"prompt", "answers"}`
+JSONL line per user turn (16k-truncated prompt text) — the calibration input
+for bench/calibrate-predicted-long.mjs.
+
 Session files are JSONL: `{"type":"message","message":{"role","content",
 "model?","isError?","toolName?"}}` and `{"type":"model_change","modelId":...}`;
 a turn ends at each user message. Malformed lines are skipped, never fatal.
@@ -20,6 +24,7 @@ a turn ends at each user message. Malformed lines are skipped, never fatal.
 Usage:
     python3 scripts/session-audit.py
     python3 scripts/session-audit.py --thresholds 10,20,50 --json
+    python3 scripts/session-audit.py --dump-turns /tmp/turns.jsonl
     python3 scripts/session-audit.py --self-check
 
 Calibration run (2026-12-11, reference machine): 2058 turns / 348 sessions /
@@ -44,6 +49,20 @@ def session_records(path):
                 yield record
 
 
+def user_text(message):
+    """A user message's text: a plain string, or the `text` blocks of a content
+    array — mirroring lastUserText() in the router."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            part.get("text", "") for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+    return ""
+
+
 def session_turns(path):
     """One entry per user turn, in file order.
 
@@ -62,7 +81,7 @@ def session_turns(path):
                 continue
             role = message.get("role")
             if role == "user":
-                current = {"answers": {}, "toolErrors": 0, "bailedOut": False, "finished": False}
+                current = {"answers": {}, "toolErrors": 0, "bailedOut": False, "finished": False, "prompt": user_text(message)[:16_000]}
                 turns.append(current)
             elif current is None:
                 continue
@@ -79,6 +98,21 @@ def session_turns(path):
 
 def answers_in(turn):
     return sum(turn["answers"].values())
+
+
+def dump_turns(root, path):
+    """One JSONL line per user turn that has a prompt: {"prompt": <16k-truncated
+    text>, "answers": <count>}. Turns without prompt text (e.g. tool-result
+    forwards) are skipped: the classifier has nothing to judge."""
+    count = 0
+    with open(path, "w") as handle:
+        for session in main_session_files(root):
+            for turn in session_turns(session):
+                if not turn["prompt"].strip():
+                    continue
+                handle.write(json.dumps({"prompt": turn["prompt"], "answers": answers_in(turn)}) + "\n")
+                count += 1
+    return count
 
 
 def rank(values, fraction):
@@ -279,8 +313,17 @@ def self_check():
         user("next turn"), answer("m4"),
     ]) + "\n")
 
-    # c.jsonl: leftover state, no completed long turns.
-    (project / "c.jsonl").write_text(user() + "\n" + answer("m5", "aborted") + "\n")
+    # c.jsonl: leftover state, no completed long turns. The first user message
+    # uses content blocks with a 20k text, so the dump covers block joining
+    # and the 16k truncation; the trailing empty prompt is skipped by the dump.
+    (project / "c.jsonl").write_text("\n".join([
+        line("message", message={"role": "user", "content": [
+            {"type": "text", "text": "y" * 20_000},
+            {"type": "image", "source": "ignored"},
+        ]}),
+        answer("m5", "aborted"),
+        line("message", message={"role": "user", "content": ""}),
+    ]) + "\n")
 
     transcript = artifacts / "run1_reviewer_transcript.jsonl"
     transcript.write_text("\n".join(
@@ -299,7 +342,7 @@ def self_check():
 
     report = analyse(root, [2, 5])
     assert report["turns"]["sessions"] == 3, report["turns"]["sessions"]
-    assert report["turns"]["turns"] == 6, report["turns"]["turns"]
+    assert report["turns"]["turns"] == 7, report["turns"]["turns"]  # c.jsonl's empty turn included here
     assert report["turns"]["answers"]["max"] == 2, report["turns"]["answers"]
     assert report["turns"]["reaching"][2]["turns"] == 4, report["turns"]["reaching"]
     assert report["turns"]["reaching"][5]["turns"] == 0, report["turns"]["reaching"]
@@ -313,6 +356,17 @@ def self_check():
     assert report["subagents"]["virtualModels"] == ["prov/auto:low"], report["subagents"]["virtualModels"]
     assert "runs 2" in render(report)
 
+    # --dump-turns round-trip: prompts and answer counts survive a dump/reload
+    # cycle, blocks are joined, text is truncated to 16k, empty prompts drop.
+    dump_path = root / "turns.jsonl"
+    written = dump_turns(root, dump_path)
+    rows = [json.loads(line) for line in dump_path.read_text().splitlines()]
+    assert written == len(rows) == 6, (written, len(rows))
+    assert [row["answers"] for row in rows] == [2, 2, 2, 2, 1, 1], rows
+    assert rows[0]["prompt"] == "go", rows[0]
+    assert rows[1]["prompt"] == "still wrong", rows[1]
+    assert rows[5]["prompt"] == "y" * 16_000, len(rows[5]["prompt"])
+
     for path in sorted(root.rglob("*"), reverse=True):
         path.unlink() if path.is_file() else path.rmdir()
     root.rmdir()
@@ -323,6 +377,7 @@ def main():
     parser.add_argument("--sessions", default="~/.pi/agent/sessions", help="Pi sessions directory (leading ~ expands)")
     parser.add_argument("--thresholds", default="10,20,50", help="comma-separated answer counts to score (default 10,20,50)")
     parser.add_argument("--json", action="store_true", help="machine output")
+    parser.add_argument("--dump-turns", metavar="PATH", help="write one {prompt, answers} JSONL line per turn and exit")
     parser.add_argument("--self-check", action="store_true", help="run the built-in asserts and exit")
     args = parser.parse_args()
 
@@ -333,6 +388,10 @@ def main():
     root = Path(args.sessions).expanduser()
     if not root.is_dir():
         parser.error(f"no sessions directory at {root}")
+    if args.dump_turns:
+        count = dump_turns(root, Path(args.dump_turns).expanduser())
+        print(f"wrote {count} turns to {args.dump_turns}")
+        return
     thresholds = sorted({int(value) for value in args.thresholds.split(",") if value.strip()})
     if not thresholds:
         parser.error("--thresholds needs at least one count")
