@@ -712,7 +712,7 @@ function loadConfig(): Config | null {
 		tagsValue !== null && typeof tagsValue === "object" && tagsObject.enabled === true && tagList.length > 0
 			? { enabled: true, list: tagList }
 			: undefined;
-	if (tagsValue !== undefined && !tags) {
+	if (tagsValue !== undefined && !tags && !((tagsObject as Record<string, unknown>).enabled === false)) {
 		console.warn(`pi-auto-router: tags in ${CONFIG_PATH} needs "enabled": true and a non-empty "list" of known tags — ignoring guardrail tags.`);
 	}
 	const numberOr = (value: unknown, fallback: number, min: number, max: number): number =>
@@ -732,7 +732,7 @@ function loadConfig(): Config | null {
 				cooldownRequests: numberOr(loopGateObject.cooldownRequests, 6, 0, 100),
 			}
 			: undefined;
-	if (loopGateValue !== undefined && !loopGate) {
+	if (loopGateValue !== undefined && !loopGate && loopGateObject.enabled !== false) {
 		console.warn(`pi-auto-router: loopGate in ${CONFIG_PATH} needs "enabled": true — ignoring the loop gate.`);
 	}
 	const stickyValue = parsedObject.stickySession;
@@ -741,7 +741,7 @@ function loadConfig(): Config | null {
 		stickyValue !== null && typeof stickyValue === "object" && stickyObject.enabled === true
 			? { enabled: true as const, pivotThreshold: numberOr(stickyObject.pivotThreshold, 0.6, 0, 1) }
 			: undefined;
-	if (stickyValue !== undefined && !stickySession) {
+	if (stickyValue !== undefined && !stickySession && stickyObject.enabled !== false) {
 		console.warn(`pi-auto-router: stickySession in ${CONFIG_PATH} needs "enabled": true — ignoring session stickiness.`);
 	}
 	if (!provider || !workhorse || !strong) {
@@ -769,7 +769,7 @@ function loadConfig(): Config | null {
 			model: typeof classifier.model === "string" ? classifier.model : "OpenJev-Flash-9B-MLX-4bit",
 			key: typeof classifier.key === "string" ? classifier.key : "",
 			timeoutMs: Math.max(1_000, numberOr(classifier.timeoutMs, 30_000, 1_000, 600_000)),
-			retries: numberOr(classifier.retries, 1, 0, 5),
+			retries: Math.floor(numberOr(classifier.retries, 1, 0, 5)),
 		},
 		threshold,
 		promoteLongAt: Math.min(numberOr(parsedObject.promoteLongAt, 0, 0, 1), threshold),
@@ -1069,7 +1069,8 @@ async function classifyTurn(request: RouterRequest, ctx: ExtensionContext): Prom
 		try {
 			const response = await postClassifier(state, questions, "You judge software engineering work requests.", request.signal, CONFIG!.classifier.timeoutMs);
 			// Retry only transient failures; a 400/401/404 will not heal in 2 s.
-			if (!response.ok && response.status !== 429 && response.status < 500) return null;
+			if (!response.ok && response.status !== 429 && response.status < 500) { await response.body?.cancel()?.catch(() => {}); return null; }
+			if (!response.ok) { await response.body?.cancel()?.catch(() => {}); }
 			if (response.ok) {
 				const body = (await response.json()) as { answers?: unknown };
 				const { pComplex, pResearch, pJudgment, pPivot, ...tagValues } = readAnswers(body.answers);
@@ -1112,18 +1113,13 @@ async function classifyLoop(trace: string, signal: AbortSignal | undefined, ctx:
 		},
 	};
 	try {
-		let probabilities: { progressing?: unknown; looping?: unknown } | undefined;
-		const classifierModel = findClassifier(ctx);
-		if (classifierModel && typeof ctx.modelRegistry.classify === "function") {
-			const result = await ctx.modelRegistry.classify(classifierModel, { state: { trace }, questions }, { signal });
-			if (result.stopReason !== "stop") return null;
-			probabilities = (result.answers.progress as { probabilities?: { progressing?: unknown; looping?: unknown } } | undefined)?.probabilities;
-		} else {
-			const response = await postClassifier({ trace }, questions, "You judge agent turn progress.", signal, Math.min(CONFIG!.classifier.timeoutMs, 5_000));
-			if (!response.ok) return null;
-			const body = (await response.json()) as { answers?: { progress?: { probabilities?: { progressing?: unknown; looping?: unknown } } } };
-			probabilities = body.answers?.progress?.probabilities;
-		}
+		// Always use the direct path with a 5 s cap so a down registry classifier
+		// cannot stall a continuation loop (the registry path uses the 30 s timeout
+		// with retries). Single attempt, never retried.
+		const response = await postClassifier({ trace }, questions, "You judge agent turn progress.", signal, Math.min(CONFIG!.classifier.timeoutMs, 5_000));
+		if (!response.ok) return null;
+		const body = (await response.json()) as { answers?: { progress?: { probabilities?: { progressing?: unknown; looping?: unknown } } } };
+		const probabilities = body.answers?.progress?.probabilities;
 		return isProb(probabilities?.looping) ? probabilities.looping : null;
 	} catch {
 		return null;

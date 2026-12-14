@@ -6,10 +6,12 @@
 // looping forever (review round 3).
 //
 // Run: node bench/test-classifyTurn.mjs
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const FAKE_HOME = "/tmp/pi-auto-router-test-home";
+const FAKE_HOME = mkdtempSync(join(tmpdir(), "pi-auto-router-test-"));
 rmSync(FAKE_HOME, { recursive: true, force: true });
 mkdirSync(`${FAKE_HOME}/.pi/agent`, { recursive: true });
 const BASE_CONFIG = {
@@ -574,7 +576,7 @@ current = { calls: 0, body: scenarios.fullThreeAnswers.body };
 r = await route([{ role: "user", content: "do this well" }], "xhigh");
 eq("xhigh short-circuits to the strong model", r.routed, "testprov/strong-m");
 eq("xhigh short-circuit makes no classifier call", current.calls, 0);
-eq
+eq("xhigh short-circuit state is the manual escalation", r.source, "state");
 // With tags enabled the same pass still runs, so guardrail tags stay logged.
 current = { calls: 0, body: taggedBody };
 r = await routeVia(tagged, [{ role: "user", content: "small fix" }], "high");

@@ -11,7 +11,12 @@ if (!existsSync(releasesDir)) {
 	console.error(`No pi installation found at ${releasesDir}; install pi first.`);
 	process.exit(1);
 }
-const release = readdirSync(releasesDir).sort().at(-1);
+const release = readdirSync(releasesDir).sort((a, b) => {
+	const pa = a.split(".").map(Number);
+	const pb = b.split(".").map(Number);
+	for (let i = 0; i < Math.max(pa.length, pb.length); i++) if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) - (pb[i] ?? 0);
+	return 0;
+}).at(-1);
 const nodeModules = join(releasesDir, release, "node_modules");
 const types = {
 	"@earendil-works/pi-coding-agent": join(nodeModules, "@earendil-works", "pi-coding-agent", "dist", "index.d.ts"),

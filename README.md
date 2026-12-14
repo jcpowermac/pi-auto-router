@@ -233,7 +233,7 @@ missing from the catalog, requests degrade to the next configured tier and log
 
 ```bash
 npm run typecheck   # tsc --strict against your installed pi types
-npm test            # unit tests: routing, risk gate, classifier provider, triage, review gate (+ python self-checks)
+npm test            # unit tests: steering, classifyTurn, predictedLongModel, decide, risk gate, classifier provider, triage, review gate (+ python self-checks)
 npm run check:doc   # doc/design.md's embedded code matches the extension
 python3 scripts/frontier-spend.py --self-check   # spend report asserts
 python3 scripts/session-audit.py --self-check    # session metrics asserts
@@ -309,9 +309,14 @@ bench/bench-router.py        # compare two decision models as this router's clas
 bench/reference-results-*.json  # raw per-call data of the reference benchmark run
 bench/test-isSteering.mjs    # unit tests for steering detection
 bench/test-classifyTurn.mjs   # stub-fetch routing tests: escalation, fallback, degrade chain
+bench/test-predictedLongModel.mjs  # unit tests for long-turn promotion
+bench/test-decide.mjs        # unit tests for routing policy
+bench/test-riskGate.mjs      # unit tests for the tool-call risk gate
 bench/test-classifierProvider.mjs  # unit tests for the classifier provider registration
 bench/test-codemodeTriage.mjs  # unit tests for the batch triage noise gates
 bench/test-reviewGate.mjs    # unit tests for the review-loop gate and the debiased judge
+bench/calibrate-predicted-long.mjs # calibration for promoteLongAt
+scripts/check-types.mjs      # tsc --strict against installed pi types
 scripts/check-doc-sync.py    # verify doc/design.md's embedded code matches the extension
 scripts/frontier-spend.py    # this month's frontier routes from the decision log
 scripts/session-audit.py     # turn/bail-out/struggle/subagent metrics to calibrate the thresholds

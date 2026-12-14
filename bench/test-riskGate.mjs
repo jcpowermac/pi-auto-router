@@ -7,9 +7,11 @@
 // line shape.
 //
 // Run: node bench/test-riskGate.mjs
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const FAKE_HOME = "/tmp/pi-auto-router-gate-test-home";
+const FAKE_HOME = mkdtempSync(join(tmpdir(), "pi-auto-router-gate-"));
 rmSync(FAKE_HOME, { recursive: true, force: true });
 mkdirSync(`${FAKE_HOME}/.pi/agent`, { recursive: true });
 const BASE_CONFIG = {

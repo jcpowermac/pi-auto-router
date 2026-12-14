@@ -97,7 +97,7 @@ function readProbabilities(value: unknown): Record<string, number> | null {
 }
 
 const argmax = (probabilities: Record<string, number>): string =>
-	Object.entries(probabilities).reduce((best, [key, p]) => (p > best[1] ? [key, p] : best), ["", -Infinity])[0];
+	Object.entries(probabilities).reduce((best, [key, p]) => (p > best[1] ? [key, p] : best), ["", -Infinity] as [string, number])[0];
 
 /** Confidence for an answer without one: (n * peak - 1) / max(1, n - 1) over
  * the probabilities. */
@@ -190,8 +190,15 @@ const classify: ProviderClassifier["classify"] = async function (
 		}
 		if (response.ok) break;
 		// Retry only transient failures; a 400/401/404 will not heal in 2 s.
-		if (response.status !== 429 && response.status < 500) return fail(`classifier responded ${response.status}`);
-		if (attempt >= cfg.retries || options?.signal?.aborted) return fail(`classifier responded ${response.status}`);
+		if (response.status !== 429 && response.status < 500) {
+			await response.body?.cancel()?.catch(() => {});
+			return fail(`classifier responded ${response.status}`);
+		}
+		if (attempt >= cfg.retries || options?.signal?.aborted) {
+			await response.body?.cancel()?.catch(() => {});
+			return fail(`classifier responded ${response.status}`);
+		}
+		await response.body?.cancel()?.catch(() => {});
 		await new Promise((resolve) => setTimeout(resolve, 2_000));
 	}
 	let body: unknown;

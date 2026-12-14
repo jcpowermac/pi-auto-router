@@ -176,6 +176,13 @@ const wireQuestion = (question) => {
 	return { type: "choice", instructions: question.instructions, criteria: { ...question.criteria } };
 };
 
+const isValidProbs = (probs) => {
+	if (typeof probs !== "object" || probs === null) return false;
+	const entries = Object.entries(probs);
+	if (entries.length === 0) return false;
+	return entries.every(([, v]) => Number.isFinite(v));
+};
+
 const readWireAnswer = (question, answer) => {
 	if (question.type === "bool") {
 		const probability = answer.probabilities?.yes ?? answer.noul;
@@ -183,11 +190,11 @@ const readWireAnswer = (question, answer) => {
 	}
 	if (question.type === "score") {
 		if (answer.type === "score" && Number.isFinite(answer.score)) return { type: "score", score: answer.score };
-		if (!answer.probabilities) return undefined;
+		if (!isValidProbs(answer.probabilities)) return undefined;
 		const score = Object.entries(answer.probabilities).reduce((sum, [key, p]) => sum + Number(key) * num(p), 0);
 		return { type: "score", score };
 	}
-	if (!answer.probabilities) return undefined;
+	if (!isValidProbs(answer.probabilities)) return undefined;
 	return {
 		type: "choice",
 		choice: typeof answer.choice === "string" ? answer.choice : argmax(answer.probabilities),
@@ -199,7 +206,7 @@ const readWireAnswer = (question, answer) => {
  * endpoint, so CLI runs and `models.classify` callers share one triage path.
  * Never throws: every failure is a result with stopReason "error". */
 export function createHttpClassifier({ url, model, key, timeoutMs = 30_000 }) {
-	return async (context) => {
+	return async (context, options) => {
 		const base = { model, timestamp: Date.now(), answers: {} };
 		const fail = (errorMessage) => ({ ...base, stopReason: "error", errorMessage });
 		const headers = { "Content-Type": "application/json" };
@@ -214,7 +221,7 @@ export function createHttpClassifier({ url, model, key, timeoutMs = 30_000 }) {
 					state: context.state,
 					questions: Object.fromEntries(Object.entries(context.questions ?? {}).map(([id, question]) => [id, wireQuestion(question)])),
 				}),
-				signal: AbortSignal.timeout(timeoutMs),
+				signal: options?.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
 			});
 			if (!response.ok) return fail(`classifier responded ${response.status}`);
 			body = await response.json();
@@ -271,7 +278,8 @@ const main = async () => {
 		key: values.key ?? config.key ?? "",
 		timeoutMs: config.timeoutMs,
 	});
-	const input = JSON.parse(readFileSync(values.input, "utf8"));
+	let input;
+	try { input = JSON.parse(readFileSync(values.input, "utf8")); } catch (error) { fail(`cannot read ${values.input}: ${error instanceof Error ? error.message : String(error)}`); }
 	let output;
 	if (values.mode === "prow") output = await triageProwLogs(input, classifyFn, options);
 	else if (values.mode === "reviews") output = await triageReviewComments(input, classifyFn, options);

@@ -11,7 +11,8 @@
 //   node scripts/review-gate.mjs review --review <file|-> [--diff <file>] [--threshold 0.6] [--url <url>] [--model <id>] [--key <key>]
 //   node scripts/review-gate.mjs judge --task "..." --candidate a.txt --candidate b.txt [...] [--url <url>] [--model <id>] [--key <key>]
 //
-// The CLI prints one JSON document on stdout and exits 0; failures exit 1.
+// The CLI prints one JSON document on stdout and exits 0; usage/IO failures exit 1,
+// classifier failures are reported in the JSON with action "error".
 // The CLI reads url/model/key from ~/.pi/agent/auto-router.json (the same
 // `classifier` block extensions/classifier-provider.ts registers), overridable
 // with --url/--model/--key.
@@ -54,17 +55,16 @@ const CONFIDENCE_CRITERIA = {
 	sure: "One answer is clearly better",
 	unsure: "It is close, ambiguous, or neither answer is usable",
 };
+const hasValidProbs = (probs) => typeof probs === "object" && probs !== null && Object.keys(probs).length > 0 && Object.values(probs).every((v) => Number.isFinite(v));
 
 const stopError = (result) =>
 	String(result?.errorMessage ?? `classifier stopped: ${result?.stopReason ?? "no result"}`);
 
-/** Gate one reviewer's output: rerun the worker only on a confident blocking verdict.
- * `nitThreshold` rides along in options for callers that want the nit probability;
- * the action itself depends on the blocking probability alone. */
-export async function evaluateReview({ diffSummary, reviewOutput } = {}, classifyFn, options = { blockThreshold: 0.6, nitThreshold: 0.5 }) {
+/** Gate one reviewer's output: rerun the worker only on a confident blocking verdict. */
+export async function evaluateReview({ diffSummary, reviewOutput } = {}, classifyFn, options = { blockThreshold: 0.6 }) {
 	const { blockThreshold = 0.6 } = options ?? {};
 	const questions = {
-		verdict: { type: "choice", instructions: "What does this review conclude?", criteria: { ...VERDICT_CRITERIA } },
+		verdict: { type: "choice", instructions: "What does this review conclude?", criteria: VERDICT_CRITERIA },
 	};
 	const state = { diffSummary: firstChars(diffSummary, DIFF_CHARS), reviewOutput: lastChars(reviewOutput, REVIEW_CHARS) };
 	let result;
@@ -75,7 +75,7 @@ export async function evaluateReview({ diffSummary, reviewOutput } = {}, classif
 	}
 	if (result?.stopReason !== "stop") return { action: "error", errorMessage: stopError(result) };
 	const answer = result.answers?.verdict;
-	if (!answer?.probabilities) return { action: "error", errorMessage: "classifier returned no answer for verdict" };
+	if (!hasValidProbs(answer?.probabilities)) return { action: "error", errorMessage: "classifier returned no answer for verdict" };
 	const pBlocking = num(answer.probabilities.blocking_defect);
 	const pNits = num(answer.probabilities.minor_nits_only);
 	const pShip = num(answer.probabilities.ship);
@@ -86,8 +86,8 @@ export async function evaluateReview({ diffSummary, reviewOutput } = {}, classif
 /** One classifier call for a pair orientation; failures become `{ error }`. */
 const askPair = async (classifyFn, task, a, b) => {
 	const questions = {
-		better: { type: "choice", instructions: "Which answer better completes `task`?", criteria: { ...BETTER_CRITERIA } },
-		confidence: { type: "choice", instructions: "How confident are you in the `better` judgement?", criteria: { ...CONFIDENCE_CRITERIA } },
+		better: { type: "choice", instructions: "Which answer better completes `task`?", criteria: BETTER_CRITERIA },
+		confidence: { type: "choice", instructions: "How confident are you in the `better` judgement?", criteria: CONFIDENCE_CRITERIA },
 	};
 	let result;
 	try {
@@ -98,7 +98,7 @@ const askPair = async (classifyFn, task, a, b) => {
 	if (result?.stopReason !== "stop") return { error: stopError(result) };
 	const better = result.answers?.better?.probabilities;
 	const confidence = result.answers?.confidence?.probabilities;
-	if (!better || !confidence) return { error: "classifier returned no answer for better/confidence" };
+	if (!hasValidProbs(better) || !hasValidProbs(confidence)) return { error: "classifier returned no answer for better/confidence" };
 	return { better: { a: num(better.a), b: num(better.b), tie: num(better.tie) }, pSure: num(confidence.sure) };
 };
 
@@ -195,7 +195,7 @@ const main = async () => {
 	if (command === "review") {
 		if (!values.review) fail("--review is required");
 		const threshold = values.threshold === undefined ? 0.6 : Number(values.threshold);
-		if (!Number.isFinite(threshold)) fail("--threshold must be a number");
+		if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) fail("--threshold must be a number between 0 and 1");
 		const reviewOutput = readFile(values.review, fail);
 		const diffSummary = values.diff === undefined ? "" : readFile(values.diff, fail);
 		output = await evaluateReview({ diffSummary, reviewOutput }, classifyFn, { blockThreshold: threshold });
