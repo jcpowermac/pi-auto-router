@@ -636,6 +636,9 @@ function loadConfig(): Config | null {
 		tagsValue !== null && typeof tagsValue === "object" && tagsObject.enabled === true && tagList.length > 0
 			? { enabled: true, list: tagList }
 			: undefined;
+	if (tagsValue !== undefined && !tags) {
+		console.warn(`pi-auto-router: tags in ${CONFIG_PATH} needs "enabled": true and a non-empty "list" of known tags — ignoring guardrail tags.`);
+	}
 	if (!provider || !workhorse || !strong) {
 		console.warn(`pi-auto-router: ${CONFIG_PATH} needs non-empty provider, models.workhorse and models.strong — the virtual model is not registered.`);
 		return null;

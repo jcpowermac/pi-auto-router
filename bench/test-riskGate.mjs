@@ -47,10 +47,10 @@ const loadGate = async (tag, overrides) => {
 
 // One tool call against a registered handler; returns the hook result plus the
 // confirm prompts the gate asked the user.
-const callTool = async (handler, toolName, confirmAnswer = true) => {
+const callTool = async (handler, toolName, confirmAnswer = true, input = { path: "x" }) => {
 	const asked = [];
 	const result = await handler(
-		{ toolName, toolCallId: "call-1", input: { path: "x" } },
+		{ toolName, toolCallId: "call-1", input },
 		{ signal: undefined, ui: { confirm: async (_title, message) => { asked.push(message); return confirmAnswer; } } },
 	);
 	return { result, asked };
@@ -104,6 +104,11 @@ eq("classifier POST carries a timeout signal", request.init.signal instanceof Ab
 const asked = JSON.parse(request.init.body);
 eq("classifier prompt is the tool call", JSON.parse(asked.state.prompt), { tool: "write", args: { path: "x" } });
 eq("classifier asks one risk question", Object.keys(asked.questions), ["risk"]);
+// A large write payload must not prefill past the 16k prompt budget: an
+// oversized prompt is what makes the 2 s timeout fire and silently allow.
+await callTool(defaults, "write", true, { path: "x", content: "y".repeat(50_000) });
+const largePrompt = JSON.parse(request.init.body).state.prompt;
+eq("large tool args truncate the classifier prompt", [largePrompt.length <= 16_000, largePrompt.length], [true, 16_000]);
 
 body = { answers: { risk: { probabilities: { low: 0.2, medium: 0.3, high: 0.5 } } } };
 r = await callTool(defaults, "write", true);

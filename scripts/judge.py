@@ -18,6 +18,7 @@ Usage:
     python3 scripts/judge.py --self-check
 """
 import argparse
+import http.client
 import json
 import sys
 import urllib.request
@@ -73,8 +74,13 @@ def ask(model, task, a, b):
     if KEY:
         headers["Authorization"] = f"Bearer {KEY}"
     req = urllib.request.Request(URL, data=body, headers=headers)
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-        return parse_body(r.read())
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            return parse_body(r.read())
+    except http.client.HTTPException as error:
+        # A truncated stream (IncompleteRead) comes out of read(), before
+        # parse_body can see it; it is not an OSError, so convert it here.
+        raise JudgeError(f"truncated classifier stream: {error}")
 
 
 def parse_body(raw):
@@ -153,7 +159,7 @@ def self_check(model):
         pass
     else:
         return "self-check failed: non-JSON body accepted without JudgeError"
-    print("self-check passed: better answer wins, malformed response rejected")
+    print("self-check passed: better answer wins, malformed and non-JSON responses rejected")
     return 0
 
 

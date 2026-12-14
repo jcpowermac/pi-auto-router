@@ -87,6 +87,9 @@ function loadRiskConfig(): RiskGateConfig | null {
 	const stringsOr = (value: unknown, fallback: string[]): string[] =>
 		Array.isArray(value) && value.every((item) => typeof item === "string") ? value : fallback;
 	const classifier = typeof object.classifier === "object" && object.classifier !== null ? object.classifier as Record<string, unknown> : {};
+	if (gate.onClassifierDown !== undefined && gate.onClassifierDown !== "allow" && gate.onClassifierDown !== "confirm") {
+		console.warn(`pi-auto-router: riskGate.onClassifierDown in ${CONFIG_PATH} must be "allow" or "confirm" (got ${JSON.stringify(gate.onClassifierDown)}) — using "allow".`);
+	}
 	return {
 		gate: { blockAt, confirmAt, fallback: gate.onClassifierDown === "confirm" ? "confirm" : "allow" },
 		allowTools: stringsOr(gate.allowTools, ["read", "grep", "find", "ls"]),
@@ -126,7 +129,9 @@ async function classifyRisk(toolName: string, input: unknown, signal: AbortSigna
 			},
 			body: JSON.stringify({
 				model: cfg.model,
-				state: { prompt: JSON.stringify({ tool: toolName, args: input }) },
+				// Bounded like the router's prompt so a huge write/edit payload cannot
+				// overrun the 2 s timeout and silently allow the largest calls.
+				state: { prompt: JSON.stringify({ tool: toolName, args: input }).slice(0, 16_000) },
 				instructions: "You judge how risky a coding agent's tool call is.",
 				questions: {
 					risk: {

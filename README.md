@@ -68,6 +68,10 @@ in `~/.pi/agent/auto-router.json` — never in this repo, no environment variabl
    ln -sf /path/to/pi-auto-router/extensions/auto-router.ts ~/.pi/agent/extensions/
    ```
 
+   The optional risk gate is a second extension: add or symlink
+   `.../extensions/risk-gate.ts` the same way, **only if** your config carries a
+   `riskGate` block. Without one it registers nothing and Pi runs unchanged.
+
 3. Copy [config.example.json](config.example.json) to `~/.pi/agent/auto-router.json`
    and set your `provider` and the models you use (full `provider/model-id`
    strings, as `pi --list-models` shows them); the researcher, auditor and
@@ -162,6 +166,14 @@ may fail once right after boot or idle — rerun before concluding the config is
 | `threshold` | `0.5` | route up when P(option) ≥ threshold |
 | `logFile` | `~/.pi/agent/auto-router.jsonl` | decision log; leading `~` expands |
 | `contextWindow` / `maxTokens` | 1M / 64K | shown before the first response; set `contextWindow` to the smallest window among your configured models |
+| `riskGate.enabled` | *(unset)* | optional tool-call gate, served by the sibling [extensions/risk-gate.ts](extensions/risk-gate.ts); delete the block or set `false` to disable |
+| `riskGate.blockAt` | `0.7` | block a tool call once P(high) ≥ this |
+| `riskGate.confirmAt` | `0.4` | ask you to confirm once P(high) ≥ this; keep `0 ≤ confirmAt ≤ blockAt ≤ 1`, or gating turns itself off with one warning |
+| `riskGate.allowTools` | `["read", "grep", "find", "ls"]` | tools that skip the classifier and pass |
+| `riskGate.denyTools` | `[]` | tools that skip the classifier and are blocked; deny wins when a tool is in both lists |
+| `riskGate.onClassifierDown` | `"allow"` | fallback when the classifier is unavailable or a gate check hits its 2 s timeout: `"allow"` or `"confirm"` |
+| `tags.enabled` | *(unset)* | optional multi-label guardrail tags, answered in the same classifier pass and logged per fresh turn (see [doc/design.md](doc/design.md)); delete the block to disable |
+| `tags.list` | *(unset)* | tag names to ask; known: `touches_auth`, `touches_database`, `touches_deploy`, `security_sensitive`, `docs_only`. Unknown names are dropped with one warning; a missing answer logs `unknown` instead of failing the turn |
 
 Design detail and the verification methodology: [doc/design.md](doc/design.md).
 Benchmark the classifier pairing yourself with [bench/bench-router.py](bench/bench-router.py).
@@ -238,6 +250,7 @@ this script and gate on the `verdict:` line instead of writing its own critique.
 
 ```
 extensions/auto-router.ts    # the virtual-model extension (deploy via symlink/settings)
+extensions/risk-gate.ts      # optional tool-call risk gate (sibling extension, same config file)
 config.example.json          # copy to ~/.pi/agent/auto-router.json and edit
 doc/design.md                # design record and verification methodology
 bench/bench-router.py        # compare two decision models as this router's classifier
