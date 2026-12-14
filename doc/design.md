@@ -3,7 +3,9 @@
 This file records how the router works, why, how it was verified, and the
 benchmark behind its default classifier model. The "Full file" block at the end
 must match `extensions/auto-router.ts` byte-for-byte; verify with
-`python3 scripts/check-doc-sync.py`.
+`python3 scripts/check-doc-sync.py`. The optional tool-call gate
+(`extensions/risk-gate.ts`) is a separate extension, described in
+[Risk gating](#risk-gating).
 
 ## Routing rules
 
@@ -283,6 +285,49 @@ Failure semantics, verified on the reference machine:
 `classifyTurn` cannot throw and always terminates; `routeTo` degrades to the
 workhorse instead of throwing when a configured model id is missing from the
 catalog. Nothing inside `route()` throws on classifier or catalog problems.
+
+## Risk gating
+
+`extensions/risk-gate.ts` is a second, independent extension. It registers a
+`tool_call` hook, which Pi fires before a tool executes; a handler that returns
+`{ block: true, reason }` stops the call, and anything else lets it run. The
+gate asks the same local classifier one extra question — `risk` with
+`low`/`medium`/`high` criteria over `JSON.stringify({ tool, args })` — and
+passes the answer through `decide()`:
+
+| Condition | Outcome |
+|---|---|
+| tool on `riskGate.denyTools` | blocked, classifier not asked (deny wins over allow) |
+| tool on `riskGate.allowTools` | allowed, classifier not asked |
+| `P(high)` ≥ `blockAt` (0.7) | blocked, `risk: high` |
+| `P(high)` ≥ `confirmAt` (0.4) | `ctx.ui.confirm`; declined → blocked, `user declined` |
+| `P(high)` < `confirmAt` | allowed |
+| classifier unavailable | `riskGate.onClassifierDown` (default `allow`) |
+
+The gate fails open by design. Its hook sits on the critical path of every tool
+call in every turn, so an outage, a malformed answer, a timeout, or a bug in the
+gate itself has to degrade the turn to unmetered rather than broken: the
+classifier call is a single POST bounded by `AbortSignal.timeout(2000)` with no
+retries (a cold 9B load can exceed 2 s, and a gate check that waits 25 s is
+worse than no gate), and the registered hook catches every throw and returns
+allow. `loadRiskConfig()` returns null — registering no handler, so Pi runs
+unchanged — for a missing `riskGate` block, `enabled: false`, or an unusable
+threshold order (`confirmAt > blockAt` warns once and disables), the same
+convention as the router's `frontier` block. Logging is fire-and-forget for the
+same reason.
+
+The gate is a sibling of the router, not a part of it. Both extensions read
+`~/.pi/agent/auto-router.json` and both POST to `classifier.url`, but neither
+calls the other or shares a verdict: the router classifies a model request, and
+that verdict cannot answer "is this particular `bash` command destructive". A
+turn that starts with a new message and then makes a tool call therefore
+produces up to two classifier POSTs, each with its own budget — so a slow
+classifier costs confirm-prompt latency, not routing latency. Gate decisions are
+appended to the router's `logFile` as their own lines, `{ ts, gate, decision,
+pHigh }` plus `reason` when there is one, so a single file tells the story of a
+turn end to end. `bench/test-riskGate.mjs` pins the config gating, the
+deny-wins-over-allow rule, the three decisions, both outage fallbacks, and the
+log shape.
 
 ## Verification methodology (applied on the reference machine, 2026-12-11)
 

@@ -22,6 +22,15 @@
 		"retries": 1
 	},
 	"threshold": 0.5,
+	"riskGate": {
+		"$comment": "Optional tool-call gate, a sibling extension to the router that reads this same file (see doc/design.md). Tools in denyTools are blocked without asking the classifier; allowTools pass likewise; deny wins when a tool is in both. Every other tool is classified once: P(high) >= blockAt blocks, >= confirmAt asks you to confirm, below allows. A classifier outage, a 2 s timeout, or a gate bug falls back to onClassifierDown. Clamp thresholds so 0 <= confirmAt <= blockAt <= 1, or gating turns itself off with one warning. Delete the block or set enabled false to disable the gate.",
+		"enabled": true,
+		"blockAt": 0.7,
+		"confirmAt": 0.4,
+		"allowTools": ["read", "grep", "find", "ls"],
+		"denyTools": [],
+		"onClassifierDown": "allow"
+	},
 	"promoteLongAt": 0,
 	"escalateAfterRequests": 10,
 	"logFile": "~/.pi/agent/auto-router.jsonl",
