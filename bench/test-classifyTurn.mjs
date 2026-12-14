@@ -74,7 +74,7 @@ const request = (messages = [{ role: "user", content: "judge this" }], level = "
 });
 const routeVia = async (reg, ...args) => {
 	const { model, state } = await reg.route(request(...args), { modelRegistry: registry });
-	return { routed: model.provider + "/" + model.id, source: state.source, pJudgment: state.pJudgment, model: state.model };
+	return { routed: model.provider + "/" + model.id, source: state.source, pJudgment: state.pJudgment, model: state.model, tags: state.tags };
 };
 const route = (...args) => routeVia(registered, ...args);
 // loadConfig() runs at import time, so a second config scenario needs a fresh
@@ -123,6 +123,75 @@ const { model: chained } = await registered.route(
 	{ modelRegistry: { find: (provider, id) => (id === "strong-m" ? undefined : { provider, id }) } },
 );
 eq("strong model missing degrades to the workhorse", chained.provider + "/" + chained.id, "testprov/workhorse-m");
+
+// --- guardrail tags (multi-label, config-gated) ---
+// loadConfig() runs at import time, so each tags shape needs its own extension.
+const TAG_LIST = ["touches_auth", "touches_database", "docs_only"];
+const taggedBody = { answers: {
+	complexity: { probabilities: { complex: 0.1 } },
+	research: { probabilities: { web_research: 0.1 } },
+	judgment: { probabilities: { judgment: 0.1 } },
+	touches_auth: { probabilities: { yes: 0.9 } },
+	touches_database: { probabilities: { yes: 0.4 } },
+	docs_only: { probabilities: { yes: 0.5 } },
+} };
+const readLogLines = async (logName) => {
+	for (let i = 0; i < 100; i++) {
+		try {
+			return readFileSync(`${FAKE_HOME}/${logName}`, "utf8").trim().split("\n")
+				.map((line) => { try { return JSON.parse(line); } catch { return null; } });
+		} catch { /* log not written yet */ }
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	return [];
+};
+
+// (a) Full answers: tags map yes/no at the threshold and land in state and log.
+const tagged = await loadExtension("cfg-tags", { tags: { enabled: true, list: TAG_LIST } });
+eq("tags config registers the router", typeof tagged?.route, "function");
+current = { calls: 0, body: taggedBody };
+r = await routeVia(tagged, [{ role: "user", content: "small fix" }], "low");
+eq("tag answers map yes/no at the threshold", JSON.stringify(r.tags), JSON.stringify({ touches_auth: "yes", touches_database: "no", docs_only: "yes" }));
+eq("tagged verdict makes exactly one classifier call", current.calls, 1);
+const taggedEntry = (await readLogLines("log-cfg-tags.jsonl")).find((entry) => entry?.routed === "testprov/workhorse-m");
+eq("fresh-turn log entry carries tags", JSON.stringify(taggedEntry?.tags), JSON.stringify({ touches_auth: "yes", touches_database: "no", docs_only: "yes" }));
+
+// (b) No tag answers: all "unknown", no retry, the classifier still routes.
+current = { calls: 0, body: { answers: {
+	complexity: { probabilities: { complex: 0.9 } },
+	research: { probabilities: { web_research: 0.1 } },
+	judgment: { probabilities: { judgment: 0.1 } },
+} } };
+r = await routeVia(tagged, [{ role: "user", content: "hard refactor" }], "low");
+eq("missing tag answers degrade to unknown", JSON.stringify(r.tags), JSON.stringify({ touches_auth: "unknown", touches_database: "unknown", docs_only: "unknown" }));
+eq("missing tag answers trigger no retry", current.calls, 1);
+eq("missing tag answers keep the classifier source", r.source, "classifier");
+
+// (c) Back-compat: no tags block -> no tags field anywhere, routes unchanged.
+current = { calls: 0, body: taggedBody };
+r = await route();
+eq("no tags block: fresh route unchanged", r.routed, "testprov/workhorse-m");
+eq("no tags block leaves state without tags", r.tags, undefined);
+const plainEntry = (await readLogLines("log.jsonl")).find((entry) => entry?.routed === "testprov/workhorse-m" && entry.promptChars);
+eq("no tags block leaves the log line without tags", plainEntry !== undefined && !("tags" in plainEntry), true);
+
+// (d) Unknown tag names: warn once and disable tags; the router still registers.
+const tagWarns = [];
+const originalWarn = console.warn;
+console.warn = (...args) => tagWarns.push(args.join(" "));
+const badTags = await loadExtension("cfg-tags-bad", { tags: { enabled: true, list: ["not_a_tag"] } });
+console.warn = originalWarn;
+eq("unknown tag names still register the router", typeof badTags?.route, "function");
+eq("unknown tag names warn once", tagWarns.filter((w) => w.includes("not_a_tag")).length, 1);
+current = { calls: 0, body: taggedBody };
+r = await routeVia(badTags, [{ role: "user", content: "small fix" }], "low");
+eq("empty tag list after filtering disables tags", r.tags, undefined);
+
+// (e) Classifier down with tags enabled: fallback route, no tags anywhere.
+current = { calls: 0, error: new Error("connection refused") };
+r = await routeVia(tagged, [{ role: "user", content: "small fix" }], "low");
+eq("classifier down with tags falls back to the level map", r.routed, "testprov/workhorse-m");
+eq("classifier down leaves state without tags", r.tags, undefined);
 
 // --- turn-length escalation ---
 current = scenarios.fullThreeAnswers;
