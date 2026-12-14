@@ -58,6 +58,10 @@ interface Config {
 	classifier: { url: string; model: string; key: string; timeoutMs: number; retries: number };
 	/** Route up when P(option) is at least this. */
 	threshold: number;
+	/** Promote a fresh workhorse verdict to the strong model when its pComplex
+	 * is at least this — borderline complexity predicts a long turn. 0 disables;
+	 * clamped to `threshold` so the band stays inside workhorse territory. */
+	promoteLongAt: number;
 	/** Promote a long-running turn to the strong model after this many model
 	 * answers since the last user message. 0 disables. */
 	escalateAfterRequests: number;
@@ -144,6 +148,7 @@ function loadConfig(): Config | null {
 			assumedCostPerRequestUsd: numberOr(frontierObject.assumedCostPerRequestUsd, 2, 0.01, 100),
 		}
 		: undefined;
+	const threshold = numberOr(parsedObject.threshold, 0.5, 0, 1);
 	return {
 		provider,
 		models: { workhorse, strong, researcher, ...(auditor ? { auditor } : {}) },
@@ -154,7 +159,8 @@ function loadConfig(): Config | null {
 			timeoutMs: Math.max(1_000, numberOr(classifier.timeoutMs, 30_000, 1_000, 600_000)),
 			retries: numberOr(classifier.retries, 1, 0, 5),
 		},
-		threshold: numberOr(parsedObject.threshold, 0.5, 0, 1),
+		threshold,
+		promoteLongAt: Math.min(numberOr(parsedObject.promoteLongAt, 0, 0, 1), threshold),
 		escalateAfterRequests: numberOr(parsedObject.escalateAfterRequests, 10, 0, 100),
 		logFile: typeof parsedObject.logFile === "string" ? expandHome(parsedObject.logFile) : os.homedir() + "/.pi/agent/auto-router.jsonl",
 		contextWindow: Math.max(1, numberOr(parsedObject.contextWindow, 1_000_000, 1, 100_000_000)),
@@ -330,6 +336,18 @@ function findModel(fullId: string): { provider: string; id: string } {
 	const slash = fullId.indexOf("/");
 	if (slash < 0) throw new Error(`pi-auto-router: model "${fullId}" must be "provider/model-id"`);
 	return { provider: fullId.slice(0, slash), id: fullId.slice(slash + 1) };
+}
+
+/** Fresh-turn promotion: predict long turns at classification time. A fresh
+ * workhorse verdict whose pComplex is at least `promoteLongAt` (clamped to the
+ * complex threshold at load, so the band [promoteLongAt, threshold) never
+ * reaches verdicts already routed up) is borderline-complex — the shape of
+ * work that drags past escalateAfterRequests. Start it on the strong model
+ * instead of paying the mid-turn escalation switch later. Other tiers and
+ * workhorse === strong configs are untouched: same-model hops are no-ops. */
+function predictedLongModel(model: string, pComplex: number, promoteLongAt: number, workhorse: string, strong: string): string {
+	if (promoteLongAt <= 0 || model !== workhorse || workhorse === strong) return model;
+	return pComplex >= promoteLongAt ? strong : model;
 }
 
 /** Completed prior turns that ran long on one model. Each user correction
@@ -517,6 +535,7 @@ export default function (pi: ExtensionAPI) {
 			const verdict = await classifyTurn(request);
 			let model: string;
 			let source: RouterState["source"];
+			let promotedLong = false;
 			if (verdict === null) {
 				model = BY_LEVEL[request.thinkingLevel] ?? CONFIG.models.workhorse;
 				source = "fallback";
@@ -536,6 +555,11 @@ export default function (pi: ExtensionAPI) {
 							? CONFIG.models.strong
 							: CONFIG.models.workhorse;
 				source = "classifier";
+				// Fresh-turn promotion: a borderline-complex workhorse verdict predicts
+				// a long turn, so start it on the strong model now.
+				const promoted = predictedLongModel(model, verdict.pComplex, CONFIG.promoteLongAt, CONFIG.models.workhorse, CONFIG.models.strong);
+				promotedLong = promoted !== model;
+				model = promoted;
 			}
 			// Session struggle memory: if this model already ran two or more long
 			// turns in this session (each user correction resets the per-turn
@@ -569,6 +593,7 @@ export default function (pi: ExtensionAPI) {
 				pResearch: state.pResearch,
 				pJudgment: state.pJudgment,
 				promptChars: lastUserText(request.messages).length,
+				...(promotedLong ? { note: "predicted long turn" } : {}),
 				...(struggleNote ? { note: struggleNote } : {}),
 			});
 			return routeTo(request, ctx, model, state);
