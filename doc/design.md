@@ -283,6 +283,17 @@ enabled and a verdict exists — the key is omitted otherwise, so existing log
 parsers (`frontier-spend.py` and friends) are unaffected. Tags are logging-
 only for now; no routing decision reads them.
 
+Appending the five tag questions does not move the routing answers: measured
+2026-12-14 on the reference machine with
+`python3 bench/bench-router.py --tags` (OpenJev-Flash-9B-MLX-4bit, 10 prompts
+× 3 repetitions), pComplex was identical with and without the tags — mean
+|ΔP(complex)| 0.000 against the 0.069 big-vs-small reference spread, and 0/10
+routing decisions changed at 0.5. The oMLX systemone endpoint scores each
+question independently of the rest of the batch, so tags cost prompt tokens and
+nothing else. Re-run that bench if the classifier server or model changes (on
+2026-12-14 the 27B no longer fit the machine's memory ceiling, so the run
+collapsed the pair onto the 9B rather than reporting big-vs-small).
+
 Failure semantics, verified on the reference machine:
 
 - connection error, abort, or `timeoutMs` timeout: **no retry**, immediate

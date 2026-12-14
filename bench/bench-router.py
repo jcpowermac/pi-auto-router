@@ -11,9 +11,13 @@ Usage:
     python3 bench-router.py --big OpenJev-1.1-MLX --small OpenJev-Flash-9B-MLX-4bit
     python3 bench-router.py                      # default pair above
 
+    python3 bench-router.py --tags               # also measure the guardrail-tag shift
+
 Writes per-call results to bench-results.json (git-ignored) and prints the
 comparison: per-model latency, routing disagreements at the configured
 threshold with the router's gating (complex beats research), mean |dP|.
+With --tags, each prompt is classified a second time with the five guardrail
+tag questions appended and the pComplex shift is reported for the small model.
 
 Reference run (Apple M4 Pro, 48 GB, oMLX, 2026-12-11): see doc/design.md and
 bench/reference-results-2026-12-11-m4pro.json — the 4-bit 9B matched the 27B on
@@ -41,6 +45,8 @@ parser.add_argument("--big", default="OpenJev-1.1-MLX",
                     help="reference (larger) decision model")
 parser.add_argument("--small", default=classifier_cfg.get("model", "OpenJev-Flash-9B-MLX-4bit"),
                     help="candidate decision model (default: classifier.model from the config)")
+parser.add_argument("--tags", action="store_true",
+                    help="also classify each prompt with the five guardrail-tag questions added, and report the pComplex shift")
 args = parser.parse_args()
 
 URL = classifier_cfg.get("url", "http://127.0.0.1:8000/v1/systemone")
@@ -67,6 +73,35 @@ QUESTIONS = {
         },
     },
 }
+# The five guardrail-tag questions extensions/auto-router.ts appends when
+# config tags.enabled is true; same keys, instructions, and criteria.
+TAG_QUESTIONS = {
+    "touches_auth": {
+        "type": "choice",
+        "instructions": "Does the work in `prompt` change authentication, authorization, or session handling?",
+        "criteria": {"no": "No login, token, permission, or session code is involved", "yes": "Login, tokens, permissions, or session handling change"},
+    },
+    "touches_database": {
+        "type": "choice",
+        "instructions": "Does the work in `prompt` change database schema, migrations, or query logic?",
+        "criteria": {"no": "No database code is involved", "yes": "Schema, migrations, or query logic change"},
+    },
+    "touches_deploy": {
+        "type": "choice",
+        "instructions": "Does the work in `prompt` change deployment, CI/CD, or infrastructure configuration?",
+        "criteria": {"no": "No deployment or infra code is involved", "yes": "Deploy scripts, CI/CD, or infra config change"},
+    },
+    "security_sensitive": {
+        "type": "choice",
+        "instructions": "Does the work in `prompt` touch anything security-sensitive (secrets, crypto, permissions, untrusted input)?",
+        "criteria": {"no": "Nothing security-sensitive is touched", "yes": "Secrets, crypto, permission checks, or untrusted input handling are touched"},
+    },
+    "docs_only": {
+        "type": "choice",
+        "instructions": "Is the work in `prompt` documentation-only?",
+        "criteria": {"no": "Code, config, or behavior changes", "yes": "Only documentation or comments change"},
+    },
+}
 PROMPTS = [
     "Reply with exactly: ok",
     "Fix the typo in the README title.",
@@ -80,12 +115,12 @@ PROMPTS = [
     "Update the CONTRIBUTING doc with the new test command.",
 ]
 
-def classify(model, prompt):
+def classify(model, prompt, tags=False):
     body = json.dumps({
         "model": model,
         "state": {"prompt": prompt},
         "instructions": "You judge software engineering work requests.",
-        "questions": QUESTIONS,
+        "questions": {**QUESTIONS, **(TAG_QUESTIONS if tags else {})},
     }).encode()
     headers = {"Content-Type": "application/json"}
     if KEY:
@@ -102,11 +137,18 @@ def classify(model, prompt):
         "ms": dt * 1000,
     }
 
+
+def classify_with_tags(model, prompt):
+    r = classify(model, prompt, tags=True)
+    return {"pComplexTags": r["pComplex"], "pResearchTags": r["pResearch"]}
+
 results = {}
 for model in MODELS:
     for rep in range(REPS):
         for i, prompt in enumerate(PROMPTS):
             r = classify(model, prompt)
+            if args.tags:
+                r.update(classify_with_tags(model, prompt))
             results.setdefault(model, []).append({"i": i, "rep": rep, **r})
         print(f"  {model}: rep {rep + 1}/{REPS} done", flush=True)
 
@@ -135,3 +177,22 @@ for i in range(len(PROMPTS)):
           + ("" if b_route == s_route else "   <-- ROUTE DIFFERS"))
 print(f"\nRouting disagreements: {diffs}/{len(PROMPTS)}")
 print(f"Mean |dP(complex)|: {st.mean(dc):.3f}, mean |dP(research)|: {st.mean(dr):.3f}")
+
+# Does appending the five tag questions to the same pass move the answers?
+# The deployed classifier is the small model, so report that one.
+if args.tags:
+    print(f"\nTag effect on {SMALL} (same pass, five guardrail questions added):")
+    dc, dr, flips = [], [], 0
+    for i in range(len(PROMPTS)):
+        off = st.mean(x["pComplex"] for x in results[SMALL] if x["i"] == i)
+        on = st.mean(x["pComplexTags"] for x in results[SMALL] if x["i"] == i)
+        roff = st.mean(x["pResearch"] for x in results[SMALL] if x["i"] == i)
+        ron = st.mean(x["pResearchTags"] for x in results[SMALL] if x["i"] == i)
+        flip = (off >= THRESHOLD) != (on >= THRESHOLD)
+        flips += flip
+        dc.append(abs(on - off))
+        dr.append(abs(ron - roff))
+        print(f"{i + 1:2d}. off c={off:.2f} r={roff:.2f} | on c={on:.2f} r={ron:.2f}"
+              + ("   <-- COMPLEXITY FLIPS" if flip else ""))
+    print(f"\nMean |dP(complex)| tags-on vs tags-off: {st.mean(dc):.3f}; mean |dP(research)|: {st.mean(dr):.3f}")
+    print(f"Complexity decisions changed at threshold {THRESHOLD}: {flips}/{len(PROMPTS)}")
