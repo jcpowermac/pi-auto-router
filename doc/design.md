@@ -221,7 +221,9 @@ flowchart TD
 ## State model
 
 `route()` returns `{model, thinkingLevel, state}`. The state is
-`{pComplex, pResearch, pJudgment, model, source}` for the current turn. Pi stores any returned
+`{pComplex, pResearch, pJudgment, model, source}` for the current turn — plus
+an optional `tags` map of guardrail tag answers when the `tags` config block
+is enabled. Pi stores any returned
 object as new state before the request is sent, so each branch must return the
 existing state (`state ?? request.state` in `routeTo`) unless it deliberately
 replaces it. State follows the session branch and survives compaction.
@@ -266,6 +268,20 @@ pass — no tokens are generated, so answer latency is prompt-prefill-bound. One
 call answers the questions (complexity, research, plus judgment when
 `models.auditor` is set) with probabilities; the router routes on `P ≥ threshold` (default 0.5, deliberately untuned — the decision log
 exists to tune it with real traffic).
+
+When a `tags` block is enabled in the config, the **same pass** also answers
+up to five binary guardrail questions — `touches_auth`, `touches_database`,
+`touches_deploy`, `security_sensitive`, `docs_only` — whose criteria live in
+`TAG_QUESTIONS` in the source. There is no second call: the questions ride
+`classifyOnce`'s payload, so the cost is a few hundred extra prompt tokens.
+A tag answer is `P(yes) ≥ threshold → "yes"`, below → `"no"`; a missing or
+wrong-typed answer is `"unknown"`, and that is its whole failure mode: tags
+are parsed outside the complexity/research/judgment requirement, trigger
+zero retries, and can never fail, delay, or reroute a turn. Tag values land
+in `RouterState.tags` and on the fresh-turn log line only when tags are
+enabled and a verdict exists — the key is omitted otherwise, so existing log
+parsers (`frontier-spend.py` and friends) are unaffected. Tags are logging-
+only for now; no routing decision reads them.
 
 Failure semantics, verified on the reference machine:
 

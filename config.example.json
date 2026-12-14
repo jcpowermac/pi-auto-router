@@ -31,6 +31,11 @@
 		"denyTools": [],
 		"onClassifierDown": "allow"
 	},
+	"tags": {
+		"$comment": "Optional multi-label guardrail tags, logged per fresh turn (see doc/design.md). Answered in the same classifier pass — no extra call. A tag answer is P(yes) >= threshold -> yes, below -> no; a missing or wrong-typed answer logs \"unknown\" and never fails, retries, or reroutes the turn. Unknown names in list are dropped with one warning; an empty list after filtering disables tags. Delete the block for today's behavior.",
+		"enabled": true,
+		"list": ["touches_auth", "touches_database", "touches_deploy", "security_sensitive", "docs_only"]
+	},
 	"promoteLongAt": 0,
 	"escalateAfterRequests": 10,
 	"logFile": "~/.pi/agent/auto-router.jsonl",
