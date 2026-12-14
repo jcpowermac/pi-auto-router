@@ -142,9 +142,12 @@ async function classifyRisk(toolName: string, input: unknown, signal: AbortSigna
 			}),
 		});
 		if (!response.ok) return null;
-		const body = (await response.json()) as { answers?: { risk?: { probabilities?: { low?: number; medium?: number; high?: number } } } };
+		const body = (await response.json()) as { answers?: { risk?: { probabilities?: Record<string, unknown> } } };
 		const p = body.answers?.risk?.probabilities;
-		if (p?.low === undefined || p?.medium === undefined || p?.high === undefined) return null;
+		// Missing, non-numeric, null, or NaN probabilities are an unusable answer:
+		// they must take the onClassifierDown path, never a threshold comparison.
+		const isProb = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+		if (!isProb(p?.low) || !isProb(p?.medium) || !isProb(p?.high)) return null;
 		return { low: p.low, medium: p.medium, high: p.high };
 	} catch {
 		return null; // abort, timeout, or bad JSON: fail open, never block on an outage

@@ -128,6 +128,19 @@ r = await callTool(strict, "write", false);
 eq("onClassifierDown confirm asks the user", r.asked.length, 1);
 eq("onClassifierDown confirm declined blocks", r.result, { block: true, reason: "user declined" });
 
+// A 200 whose probabilities are strings or nulls is an unusable answer, not a
+// verdict: it must take the onClassifierDown path, never a threshold compare.
+error = undefined;
+body = { answers: { risk: { probabilities: { low: 0.1, medium: 0.1, high: "0.8" } } } };
+r = await callTool(defaults, "write");
+eq("string probability falls back to allow", r.result, undefined);
+eq("string probability asks no confirm", r.asked.length, 0);
+r = await callTool(strict, "write", false);
+eq("string probability falls back per onClassifierDown", r.asked.length, 1);
+body = { answers: { risk: { probabilities: { low: 0.1, medium: 0.1, high: null } } } };
+r = await callTool(defaults, "write");
+eq("null probability falls back to allow", r.result, undefined);
+
 // A throwing UI never breaks the turn: the hook catches, logs, and allows.
 error = undefined;
 body = { answers: { risk: { probabilities: { low: 0.2, medium: 0.3, high: 0.5 } } } };
