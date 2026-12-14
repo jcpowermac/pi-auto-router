@@ -7,7 +7,7 @@
 	"license": "Apache-2.0",
 	"scripts": {
 		"typecheck": "node scripts/check-types.mjs",
-		"test": "node bench/test-isSteering.mjs && node bench/test-classifyTurn.mjs && node bench/test-predictedLongModel.mjs",
+		"test": "node bench/test-isSteering.mjs && node bench/test-classifyTurn.mjs && node bench/test-predictedLongModel.mjs && node bench/test-decide.mjs",
 		"check:doc": "python3 scripts/check-doc-sync.py"
 	}
 }
