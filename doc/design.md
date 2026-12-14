@@ -19,6 +19,7 @@ physical model plus a thinking level.
 | new user message at level `max`, frontier configured | the frontier model | deliberate human escalation; the classifier is never asked, because no verdict can justify the price |
 | steering mid-turn | the turn's stored decision | a second classification costs latency and the turn already has context |
 | new user message | classifier verdict: complex → strong, judgment-and-not-complex → auditor (when configured), web-research-and-not-complex → researcher, else workhorse | the classifier predicts work type better than the user's last level choice |
+| new user message, `promoteLongAt` > 0, workhorse verdict with pComplex ≥ `promoteLongAt` | the strong model | predicted-long promotion: borderline-complex work is the shape that drags past `escalateAfterRequests`, so start it on the strong model up front; disabled by default (see [Fresh-turn promotion](#fresh-turn-promotion-promotelongat)) |
 | classifier unavailable | thinking-level map (`low`/`medium` → workhorse, `high`/`max`/`xhigh` → strong) | routing must never fail a turn |
 
 Selected level `high`/`max` (and `xhigh` for providers using it) always forces an
@@ -71,6 +72,21 @@ flowchart LR
     G -->|"no: log the cap once per turn"| S
     M["human selects level max"] --> F
 ```
+
+### Fresh-turn promotion (`promoteLongAt`)
+
+`promoteLongAt` (default `0`, disabled) adds one more route: a fresh workhorse
+verdict whose pComplex falls in `[promoteLongAt, threshold)` starts the turn on
+the strong model, paying one early switch instead of the mid-turn
+`escalateAfterRequests` cache miss. It ships dormant because the 2026-12-14
+calibration against session history (two 800-turn runs through
+`scripts/session-audit.py --dump-turns` and
+`bench/calibrate-predicted-long.mjs`) found pComplex uncorrelated with turn
+length: the best candidate (`0.05`) recalled only 40.7% of ≥10-answer turns
+while promoting 39.1% of all turns — double the <20% promotion cap — and
+promoted turns were actually long just 36–45% of the time against a 35% base
+rate. No threshold satisfies both targets, so the default stays `0`; recalibrate
+with the same two scripts if a future classifier model changes the picture.
 
 ### Session struggle memory
 

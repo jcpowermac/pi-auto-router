@@ -154,6 +154,7 @@ may fail once right after boot or idle — rerun before concluding the config is
 | `classifier.timeoutMs` | `30000` | per-attempt timeout; timeouts are *not* retried |
 | `classifier.retries` | `1` | retries for transient HTTP failures (2 s backoff) |
 | `escalateAfterRequests` | `10` | promote a still-running workhorse/researcher turn to the strong model after this many model replies; `0` disables; auditor exempt |
+| `promoteLongAt` | `0` | promote a fresh workhorse verdict to the strong model when its pComplex ≥ this (predicted-long promotion); `0` disables — the default, because the 2026-12-14 calibration found pComplex does not predict turn length; calibrate against your own history with `scripts/session-audit.py --dump-turns` then `bench/calibrate-predicted-long.mjs` |
 | `frontier.model` | *(unset)* | optional paid tier (`provider/model-id`); omit the whole block to stay free-only |
 | `frontier.afterRequests` | `50` | marathon backstop: move a turn still running after this many answers to the frontier model, budget permitting; `0` disables |
 | `frontier.budgetUsd` | `300` | monthly frontier budget |
