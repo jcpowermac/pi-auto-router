@@ -405,6 +405,35 @@ eq("a single long turn does not promote", r.routed, "testprov/researcher-m");
 r = await routeVia(struggleModule);
 eq("a fresh session routes by the verdict", r.routed, "testprov/researcher-m");
 
+// --- fresh-turn long-turn promotion (promoteLongAt) ---
+// A borderline verdict (pComplex 0.4, below the 0.5 threshold) would route to
+// the workhorse; promoteLongAt starts such predicted-long turns on strong.
+const borderlineBody = { answers: {
+	complexity: { probabilities: { complex: 0.4 } },
+	research: { probabilities: { web_research: 0.1 } },
+	judgment: { probabilities: { judgment: 0.1 } },
+} };
+current = { calls: 0, body: borderlineBody };
+const promotedRouter = await loadExtension("cfg20", { promoteLongAt: 0.3 });
+r = await routeVia(promotedRouter, [{ role: "user", content: "borderline task" }], "low");
+eq("borderline complexity promotes the fresh turn to strong", r.routed, "testprov/strong-m");
+eq("promotion logs the predicted-long-turn note", (await waitForLogNote("log-cfg20.jsonl", "predicted long turn"))?.note, "predicted long turn");
+
+current = { calls: 0, body: scenarios.plainAnswer.body };
+r = await routeVia(promotedRouter);
+eq("a verdict below the band stays on the workhorse", r.routed, "testprov/workhorse-m");
+
+// Back-compat: without the key, borderline verdicts behave exactly as before.
+current = { calls: 0, body: borderlineBody };
+r = await route();
+eq("no promoteLongAt key leaves borderline verdicts on the workhorse", r.routed, "testprov/workhorse-m");
+
+// promoteLongAt is clamped to threshold: 0.9 acts as 0.5, so a 0.4 verdict stays put.
+current = { calls: 0, body: borderlineBody };
+const clampedRouter = await loadExtension("cfg21", { promoteLongAt: 0.9 });
+r = await routeVia(clampedRouter);
+eq("promoteLongAt above threshold is clamped to it", r.routed, "testprov/workhorse-m");
+
 // --- manual max escalation and the degrade chain ---
 const manualMax = await loadExtension("cfg10", { frontier: { model: "testprov/frontier-m" } });
 current = { calls: 0, body: scenarios.fullThreeAnswers.body };
