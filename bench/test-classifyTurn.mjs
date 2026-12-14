@@ -105,6 +105,18 @@ eq("missing judgment terminates via partial verdict (no hang)", r.routed, "testp
 eq("missing judgment retries exactly once then proceeds", scenarios.missingJudgment.calls, 2);
 eq("partial verdict has no pJudgment", r.pJudgment, null);
 
+// A 200 whose probabilities are not numbers must count as missing answers
+// (the same guard the risk gate got), not flow a string into the tier decision.
+current = { calls: 0, body: { answers: {
+	complexity: { probabilities: { complex: "0.9" } },
+	research: { probabilities: { web_research: 0.1 } },
+	judgment: { probabilities: { judgment: 0.1 } },
+} } };
+r = await route();
+eq("a string probability retries exactly once then falls back", current.calls, 2);
+eq("a string probability falls back to the level map", r.source, "fallback");
+eq("a string probability leaves no verdict in state", r.pJudgment, null);
+
 current = scenarios.connectionError;
 r = await route();
 eq("classifier down falls back to the level map", r.routed, "testprov/workhorse-m");

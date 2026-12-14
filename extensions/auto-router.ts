@@ -77,7 +77,40 @@ interface Config {
 		budgetUsd: number;
 		assumedCostPerRequestUsd: number;
 	};
+	/** Optional multi-label guardrail tags: binary questions answered in the
+	 * same classifier pass and logged per fresh turn. Absent = today's behavior. */
+	tags?: { enabled: boolean; list: string[] };
 }
+
+/** One binary guardrail question per tag; names are the config key and the
+ * classifier question key. */
+const TAG_QUESTIONS: Record<string, { type: "choice"; instructions: string; criteria: { no: string; yes: string } }> = {
+	touches_auth: {
+		type: "choice",
+		instructions: "Does the work in `prompt` change authentication, authorization, or session handling?",
+		criteria: { no: "No login, token, permission, or session code is involved", yes: "Login, tokens, permissions, or session handling change" },
+	},
+	touches_database: {
+		type: "choice",
+		instructions: "Does the work in `prompt` change database schema, migrations, or query logic?",
+		criteria: { no: "No database code is involved", yes: "Schema, migrations, or query logic change" },
+	},
+	touches_deploy: {
+		type: "choice",
+		instructions: "Does the work in `prompt` change deployment, CI/CD, or infrastructure configuration?",
+		criteria: { no: "No deployment or infra code is involved", yes: "Deploy scripts, CI/CD, or infra config change" },
+	},
+	security_sensitive: {
+		type: "choice",
+		instructions: "Does the work in `prompt` touch anything security-sensitive (secrets, crypto, permissions, untrusted input)?",
+		criteria: { no: "Nothing security-sensitive is touched", yes: "Secrets, crypto, permission checks, or untrusted input handling are touched" },
+	},
+	docs_only: {
+		type: "choice",
+		instructions: "Is the work in `prompt` documentation-only?",
+		criteria: { no: "Code, config, or behavior changes", yes: "Only documentation or comments change" },
+	},
+};
 
 /** Read ~/.pi/agent/auto-router.json over code defaults. Null when unusable. */
 function loadConfig(): Config | null {
@@ -131,6 +164,21 @@ function loadConfig(): Config | null {
 						: `a ${typeof frontierValue}`;
 		console.warn(`pi-auto-router: frontier in ${CONFIG_PATH} must be an object with a "model": "provider/model-id" string (got ${shape}) — ignoring the frontier tier.`);
 	}
+	// Multi-label guardrail tags: present only as an object with enabled === true
+	// and a list of known tag names. Unknown names warn once and are dropped; an
+	// empty list after filtering disables tags entirely (absent = today's behavior).
+	const tagsValue = parsedObject.tags;
+	const tagsObject = (typeof tagsValue === "object" && tagsValue !== null ? tagsValue : {}) as Record<string, unknown>;
+	const rawTagList = Array.isArray(tagsObject.list) ? tagsObject.list : [];
+	const tagList = rawTagList.filter((name): name is string => typeof name === "string" && name in TAG_QUESTIONS);
+	const droppedTags = rawTagList.filter((name) => !(typeof name === "string" && name in TAG_QUESTIONS));
+	if (droppedTags.length > 0) {
+		console.warn(`pi-auto-router: unknown tags in ${CONFIG_PATH} were dropped: ${droppedTags.map(String).join(", ")} (known: ${Object.keys(TAG_QUESTIONS).join(", ")}) — the remaining tags are used.`);
+	}
+	const tags =
+		tagsValue !== null && typeof tagsValue === "object" && tagsObject.enabled === true && tagList.length > 0
+			? { enabled: true, list: tagList }
+			: undefined;
 	if (!provider || !workhorse || !strong) {
 		console.warn(`pi-auto-router: ${CONFIG_PATH} needs non-empty provider, models.workhorse and models.strong — the virtual model is not registered.`);
 		return null;
@@ -166,6 +214,7 @@ function loadConfig(): Config | null {
 		contextWindow: Math.max(1, numberOr(parsedObject.contextWindow, 1_000_000, 1, 100_000_000)),
 		maxTokens: Math.max(1, numberOr(parsedObject.maxTokens, 65_536, 1, 10_000_000)),
 		...(frontier ? { frontier } : {}),
+		...(tags ? { tags } : {}),
 	};
 }
 
@@ -181,6 +230,9 @@ interface RouterState {
 	/** Set once the frontier rung was blocked by the monthly cap, so a capped
 	 * marathon logs its note on the first blocked attempt only. */
 	frontierCapNoted?: boolean;
+	/** Multi-label guardrail tags from this turn's classifier pass; present
+	 * only when tags are enabled in the config. */
+	tags?: Record<string, "yes" | "no" | "unknown">;
 }
 
 /** Classifier answers for a new user message. pJudgment is present only when
@@ -189,6 +241,9 @@ interface Verdict {
 	pComplex: number;
 	pResearch: number;
 	pJudgment?: number;
+	/** Multi-label guardrail tags from the same pass; present only when tags
+	 * are enabled. A dropped answer is "unknown" — never a retry. */
+	tags?: Record<string, "yes" | "no" | "unknown">;
 }
 type RouterRequest = ModelRouteRequest<RouterState>;
 
@@ -241,6 +296,27 @@ function log(entry: Record<string, unknown>): void {
 		.catch(() => {});
 }
 
+/** A usable probability: a finite number. Anything else counts as a missing
+ * answer (the same guard extensions/risk-gate.ts got) so a wrong-typed body
+ * drives the existing retry/fallback paths instead of flowing a string into
+ * the tier decision. */
+const isProb = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+
+/** Map one classifier response body to tag values. A missing or wrong-typed
+ * answer is "unknown" — never a retry, never a failed turn. */
+function readTags(
+	answers: { [tag: string]: unknown } | undefined,
+	list: readonly string[],
+	threshold: number,
+): Record<string, "yes" | "no" | "unknown"> {
+	const tags: Record<string, "yes" | "no" | "unknown"> = {};
+	for (const tag of list) {
+		const p = (answers?.[tag] as { probabilities?: { yes?: unknown } } | undefined)?.probabilities?.yes;
+		tags[tag] = isProb(p) ? (p >= threshold ? "yes" : "no") : "unknown";
+	}
+	return tags;
+}
+
 async function classifyOnce(prompt: string, signal: AbortSignal | undefined): Promise<Response> {
 	const cfg = CONFIG!.classifier;
 	const timeout = AbortSignal.timeout(cfg.timeoutMs);
@@ -284,6 +360,9 @@ async function classifyOnce(prompt: string, signal: AbortSignal | undefined): Pr
 						},
 					}
 					: {}),
+				...(CONFIG!.tags
+					? Object.fromEntries(CONFIG!.tags.list.map((tag) => [tag, TAG_QUESTIONS[tag]]))
+					: {}),
 			},
 		}),
 	});
@@ -301,26 +380,28 @@ async function classifyTurn(request: RouterRequest): Promise<Verdict | null> {
 			if (response.ok) {
 				const body = (await response.json()) as {
 					answers?: {
-						complexity?: { probabilities?: { complex?: number } };
-						research?: { probabilities?: { web_research?: number } };
-						judgment?: { probabilities?: { judgment?: number } };
-					};
+						complexity?: { probabilities?: { complex?: unknown } };
+						research?: { probabilities?: { web_research?: unknown } };
+						judgment?: { probabilities?: { judgment?: unknown } };
+					} & { [tag: string]: unknown };
 				};
-				const pComplex = body.answers?.complexity?.probabilities?.complex;
-				const pResearch = body.answers?.research?.probabilities?.web_research;
-				const pJudgment = body.answers?.judgment?.probabilities?.judgment;
+				const answers = body.answers;
+				const pComplex = answers?.complexity?.probabilities?.complex;
+				const pResearch = answers?.research?.probabilities?.web_research;
+				const pJudgment = answers?.judgment?.probabilities?.judgment;
+				const tagValues = CONFIG!.tags ? { tags: readTags(answers, CONFIG!.tags.list, CONFIG!.threshold) } : {};
 				// A judgment answer is required only when an auditor tier exists. A
 				// 200 that omits it gets one bounded retry (malformed body); if the
 				// server consistently drops the question, use the two answers we
 				// have rather than losing the whole classifier (review round 3 —
 				// a bare `continue` here used to bypass the retry bound and hang).
-				if (pComplex !== undefined && pResearch !== undefined) {
-					if (pJudgment !== undefined || !CONFIG!.models.auditor) {
-						return { pComplex, pResearch, ...(pJudgment !== undefined ? { pJudgment } : {}) };
+				if (isProb(pComplex) && isProb(pResearch)) {
+					if (isProb(pJudgment) || !CONFIG!.models.auditor) {
+						return { pComplex, pResearch, ...(isProb(pJudgment) ? { pJudgment } : {}), ...tagValues };
 					}
 					if (attempt >= CONFIG!.classifier.retries) {
 						console.warn("pi-auto-router: classifier dropped the judgment answer; routing without judgment.");
-						return { pComplex, pResearch };
+						return { pComplex, pResearch, ...tagValues };
 					}
 				}
 			}
@@ -583,6 +664,7 @@ export default function (pi: ExtensionAPI) {
 				pJudgment: verdict?.pJudgment ?? null,
 				model,
 				source,
+				...(verdict?.tags ? { tags: verdict.tags } : {}),
 			};
 			log({
 				reason: request.reason,
@@ -593,6 +675,7 @@ export default function (pi: ExtensionAPI) {
 				pResearch: state.pResearch,
 				pJudgment: state.pJudgment,
 				promptChars: lastUserText(request.messages).length,
+				...(state.tags ? { tags: state.tags } : {}),
 				...(promotedLong ? { note: "predicted long turn" } : {}),
 				...(struggleNote ? { note: struggleNote } : {}),
 			});
