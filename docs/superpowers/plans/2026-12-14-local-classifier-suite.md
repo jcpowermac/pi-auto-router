@@ -2,8 +2,8 @@
 
 > **For agentic workers:** Follow TDD strictly (write failing test first, run it to see RED, implement minimal code to reach GREEN, verify all checks, commit). Keep changes lean (Ponytail: no dead abstractions, no extra dependencies, Node stdlib + Pi types only).
 
-**Goal:** Turn the local `oMLX` OpenJev System One model into a first-class Pi `classifier` provider and implement all five high-leverage capabilities from `doc/classifier-review.md`:
-1. Native Pi `omlx` classifier provider extension (`extensions/omlx-classifier.ts`)
+**Goal:** Register any configured Jev-like / System One endpoint (`oMLX`, `llama.cpp`, or remote `/v1/systemone` gateway) as a first-class Pi `classifier` provider and implement all five capabilities from `doc/classifier-review.md`:
+1. Backend-agnostic Pi `classifier` provider extension (`extensions/classifier-provider.ts`)
 2. Symptom-based mid-turn loop escalation (`loopGate` in `extensions/auto-router.ts`)
 3. `:high`/`:xhigh` classifier short-circuit + sticky session routing with topic-pivot re-entry (`stickySession` in `extensions/auto-router.ts`)
 4. Zero-context `codemode` batch triage helpers for Prow logs, PR review comments, and search passages (`scripts/codemode-triage.mjs`)
@@ -16,18 +16,18 @@
 
 ---
 
-## Task 1: Native `omlx` Classifier Provider Extension (`extensions/omlx-classifier.ts`)
+## Task 1: Backend-Agnostic Jev / System One Classifier Provider (`extensions/classifier-provider.ts`)
 
 **Files:**
-- Create: `bench/test-omlxClassifier.mjs`
-- Create: `extensions/omlx-classifier.ts`
+- Create: `bench/test-classifierProvider.mjs`
+- Create: `extensions/classifier-provider.ts`
 - Modify: `scripts/check-types.mjs`
 
 ### Contract & Requirements
 
-1. Read `~/.pi/agent/auto-router.json` at load time (same `os.homedir() + "/.pi/agent/auto-router.json"` pattern as `auto-router.ts` and `risk-gate.ts`). If missing, malformed, or `classifier.enabled === false`, return without registering anything.
+1. Read `~/.pi/agent/auto-router.json` at load time (same `os.homedir() + "/.pi/agent/auto-router.json"` pattern as `auto-router.ts` and `risk-gate.ts`). If missing, malformed, or `classifier.enabled === false`, return without registering anything. Do NOT name anything after `oMLX` — this registers any Jev-like `/v1/systemone` classifier (`oMLX`, `llama.cpp`, vLLM, or remote System One gateway).
 2. Default classifier fields:
-   - `providerId`: `config.classifier?.provider ?? "omlx"` (must be non-empty string)
+   - `providerId`: `config.classifier?.provider ?? "jev"` (must be non-empty string)
    - `url`: `config.classifier?.url ?? "http://127.0.0.1:8000/v1/systemone"`
    - `model`: `config.classifier?.model ?? "OpenJev-Flash-9B-MLX-4bit"`
    - `key`: `config.classifier?.key ?? ""`
@@ -54,20 +54,20 @@
    - Never throws; always resolves to `ClassifierResult`:
      `{ api: model.api, provider: model.provider, model: model.id, answers: {}, stopReason: "stop" | "error" | "aborted", errorMessage?, usage?, timestamp: Date.now() }`.
    - Reject `context.images?.length` when `!model.input.includes("image")` by returning `stopReason: "error"`.
-   - Wire translation for `oMLX` `/v1/systemone`:
+   - Wire translation for any `/v1/systemone` endpoint:
      - `choice` -> `{ type: "choice", instructions, criteria }` -> expects `answer.probabilities` record of finite numbers; pick `choice` as `answer.choice` if string else argmax key of `probabilities`; compute `confidence` if finite number from server else `(n * peak - 1) / Math.max(1, n - 1)`.
-     - `bool` -> translate to `{ type: "choice", instructions: question.instructions, criteria: { yes: question.criteria.true, no: question.criteria.false } }`! **Why:** `oMLX`'s `/v1/systemone` endpoint is proven in `bench/bench-router.py` and `auto-router.ts` (`TAG_QUESTIONS`) to score binary `{ yes, no }` `choice` questions reliably, whereas not all local OpenJev builds implement TypeSafe's proprietary `noul` wire type. Map `probabilities.yes` back to `{ type: "bool", probability }`! (If a server instead returns `{ type: "noul", noul: number }`, accept that too.)
-     - `score` -> if server supports `type: "score"` with numeric `score`, use it; otherwise translate `criteria: string[]` to indexed `choice` keys `"0".."k-1"` (`Object.fromEntries(question.criteria.map((c, i) => [String(i), c]))`), compute expected value `sum(i * p_i)` as `score` and `(n * peak - 1) / Math.max(1, n - 1)` as `confidence`! That guarantees `choice`, `bool`, and `score` ALL work against local `oMLX` `/v1/systemone`!
+     - `bool` -> translate to `{ type: "choice", instructions: question.instructions, criteria: { yes: question.criteria.true, no: question.criteria.false } }`. **Why:** Every `/v1/systemone` implementation (`oMLX`, `llama.cpp`, OpenJev, TypeSafe) scores binary `{ yes, no }` `choice` questions, whereas not all local System One servers implement TypeSafe's `noul` wire type. Map `probabilities.yes` back to `{ type: "bool", probability }` (and if a server returns `{ type: "noul", noul: number }`, accept that too).
+     - `score` -> if server supports `type: "score"` with numeric `score`, accept `{ type: "score", score }` when returned; on wire send indexed `choice` keys `"0".."k-1"` (`Object.fromEntries(question.criteria.map((c, i) => [String(i), c]))`), computing expected value `sum(i * p_i)` as `score` and `(n * peak - 1) / Math.max(1, n - 1)` as `confidence` (while also accepting a native `{ type: "score", score, confidence }` response if a server returns one).
    - Timeout & retry semantics matching `auto-router.ts`:
      - Combine `AbortSignal.timeout(timeoutMs)` with `options?.signal` (`AbortSignal.any` when `options?.signal` is provided).
      - Connection error / timeout / abort: **no retry**, return `stopReason: options?.signal?.aborted ? "aborted" : "error"` with `errorMessage`.
      - Transient non-2xx HTTP status: up to `retries` retries after 2,000 ms (unless `options?.signal` aborts), then `stopReason: "error"`.
      - Malformed JSON or non-numeric probabilities: return `stopReason: "error"` with descriptive `errorMessage`.
-5. Add `extensions/omlx-classifier.ts` to `files` in `scripts/check-types.mjs`.
-6. Unit test `bench/test-omlxClassifier.mjs`:
+5. Add `extensions/classifier-provider.ts` to `files` in `scripts/check-types.mjs`.
+6. Unit test `bench/test-classifierProvider.mjs`:
    - Missing config registers nothing; `classifier.enabled: false` registers nothing.
-   - Valid config calls `pi.registerProvider("omlx", ...)` with `type: "classifier"` and non-empty `apiKey`.
-   - `classify()` handles `choice`, `bool` (translated to `yes`/`no` choice and mapped back to `{ type: "bool", probability }`), and `score` (mapped back to expected numeric `score` in `[0, criteria.length - 1]`).
+   - Valid config calls `pi.registerProvider("jev", ...)` (and honors custom `classifier.provider`) with `type: "classifier"` and non-empty `apiKey`.
+   - `classify()` handles `choice`, `bool` (translated to `yes`/`no` choice and mapped back to `{ type: "bool", probability }`, plus native `noul` acceptance), and `score` (mapped back to expected numeric `score` in `[0, criteria.length - 1]`).
    - Transient 503 retries once and succeeds; network error does not retry and returns `stopReason: "error"`; caller `AbortSignal` returns `stopReason: "aborted"`; string/NaN probability returns `stopReason: "error"`.
 
 ---
@@ -91,8 +91,8 @@
      - Verify existing assertion `escalated judgment routes to the strong model` in `bench/test-classifyTurn.mjs` still passes AND add an assertion verifying `current.calls === 0` when `:high` is selected without `tags`!
 
 2. **Registry-First Classifier Dispatch in `auto-router.ts`:**
-   - Pass `ctx` into `classifyTurn(request, ctx)` (and `classifyLoop` / `classifyPivot` helpers).
-   - If `ctx.modelRegistry.findOfType?.("classifier", CONFIG.classifier.provider, CONFIG.classifier.model)` returns a registered classifier model AND `typeof ctx.modelRegistry.classify === "function"`, use `ctx.modelRegistry.classify(...)`! Otherwise fall back to the existing `fetch(CONFIG.classifier.url, ...)` path so standalone unit tests with minimal mock `{ modelRegistry: { find } }` continue working unchanged!
+   - Pass `ctx` into `classifyTurn(request, ctx)` (and `classifyLoop` helper).
+   - If `ctx.modelRegistry.findOfType?.("classifier", CONFIG.classifier.provider, CONFIG.classifier.model)` (where `CONFIG.classifier.provider` defaults to `"jev"`) returns a registered classifier model AND `typeof ctx.modelRegistry.classify === "function"`, use `ctx.modelRegistry.classify(...)`! Otherwise fall back to the existing `fetch(CONFIG.classifier.url, ...)` path so standalone unit tests with minimal mock `{ modelRegistry: { find } }` continue working unchanged!
 
 3. **Symptom-Based Mid-Turn Loop Escalation (`loopGate`, Task 2):**
    - Config shape (optional block in `~/.pi/agent/auto-router.json`; absent or `enabled: false` preserves exact current behavior):
@@ -139,7 +139,7 @@
        - Keep `request.state.model` (preserving prompt cache across follow-up turns!) unless `struggleRepeats` promotes it to `strong` or the new verdict explicitly demands `strong` (`verdict.pComplex >= CONFIG.threshold`) while `request.state.model` was `workhorse`!
        - Log `note: "stickySession kept model (pPivot=...)"`.
 
-5. Update `config.example.json` to document `classifier.provider` (`"omlx"`), `escalateAfterRequests: 25`, `loopGate` (`enabled: true, afterRequests: 12, afterErrors: 2, threshold: 0.7, cooldownRequests: 6`), and `stickySession` (`enabled: true, pivotThreshold: 0.6`), while removing `tags.enabled: true` (set `enabled: false` or omit by default with clear comment).
+5. Update `config.example.json` to document `classifier.provider` (`"jev"`), `escalateAfterRequests: 25`, `loopGate` (`enabled: true, afterRequests: 12, afterErrors: 2, threshold: 0.7, cooldownRequests: 6`), and `stickySession` (`enabled: true, pivotThreshold: 0.6`), while setting `tags.enabled: false` by default with clear comment.
 6. Sync `doc/design.md`'s `# Full file` typescript block with `extensions/auto-router.ts` and verify `npm run check:doc` passes!
 
 ---
@@ -177,7 +177,7 @@ Export three pure async batch functions (with bounded concurrency, default `conc
    - Classifies `{ claim, passage }` on `relevant`: `bool` (`true`: "Directly answers, supports, or refutes the claim with concrete facts", `false`: "Tangential, boilerplate, or unrelated").
    - Returns passages with `probability >= threshold` sorted by `probability` descending, plus `droppedCount`.
 
-4. `createHttpClassifier({ url, model, key, timeoutMs })`: lightweight adapter implementing the exact same `(context) => Promise<ClassifierResult>` shape over `oMLX` `/v1/systemone` so CLI usage and `codemode` `models.classify` share 100% of the logic.
+4. `createHttpClassifier({ url, model, key, timeoutMs })`: lightweight adapter implementing the exact same `(context) => Promise<ClassifierResult>` shape over any `/v1/systemone` Jev-like endpoint so CLI usage and `codemode` `models.classify` share 100% of the logic.
 5. `bench/test-codemodeTriage.mjs`: tests all three triage functions, concurrency preservation, truncation bounds, sorting, error/malformed-response resilience (failed items reported in `errors`, never crashing the batch), and `createHttpClassifier` wire mapping.
 
 ---
@@ -188,7 +188,7 @@ Export three pure async batch functions (with bounded concurrency, default `conc
 - Create: `bench/test-reviewGate.mjs`
 - Create: `scripts/review-gate.mjs`
 - Modify: `package.json` (wire all new `bench/test-*.mjs` suites into `npm test`)
-- Modify: `README.md` (concise documentation for `omlx-classifier.ts`, `loopGate`/`stickySession`, `codemode-triage.mjs`, and `review-gate.mjs`)
+- Modify: `README.md` (concise documentation for `classifier-provider.ts`, `loopGate`/`stickySession`, `codemode-triage.mjs`, and `review-gate.mjs`)
 
 ### Contract & Requirements
 
@@ -220,8 +220,8 @@ Export three pure async batch functions (with bounded concurrency, default `conc
    - `bench/test-predictedLongModel.mjs`
    - `bench/test-decide.mjs`
    - `bench/test-riskGate.mjs`
-   - `bench/test-omlxClassifier.mjs`
+   - `bench/test-classifierProvider.mjs`
    - `bench/test-codemodeTriage.mjs`
    - `bench/test-reviewGate.mjs`
 
-5. Update `README.md` concisely so all 5 capabilities and commands are documented cleanly without breaking `scripts/check-doc-sync.py`.
+5. Update `README.md` concisely so all 5 capabilities and commands are documented cleanly (framing the classifier provider generically for any Jev-like `/v1/systemone` server, whether `oMLX`, `llama.cpp`, or remote) without breaking `scripts/check-doc-sync.py`.

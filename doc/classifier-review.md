@@ -4,7 +4,7 @@
 
 - **Per-turn prompt classification (as built today): Stop.** First-message text does not predict coding turn length, switching models every turn breaks KV/prompt caching, and 74% of live classifier calls were overridden by `thinkingLevel: high`.
 - **Mid-turn model escalation: Keep, but change the trigger.** Escalating at `escalateAfterRequests: 10` hits 35.4% of normal coding turns; escalate on **looping/error symptoms** or marathon turns (`>= 40–50`), not raw step count.
-- **Local OpenJev classifier on this machine: Keep and re-aim.** Register `oMLX` as a first-class Pi `classifier` provider (`ctx.modelRegistry` + `codemode`), switch routing to **phase-locked + loop-detection**, and use `models.classify()` for zero-context batch triage.
+- **Jev-like classifier on this machine: Keep and re-aim.** Register the configured `/v1/systemone` endpoint as a first-class Pi `classifier` provider (`extensions/classifier-provider.ts` -> `ctx.modelRegistry` + `codemode`), switch routing to **phase-locked + loop-detection**, and use `models.classify()` for zero-context batch triage.
 
 ---
 
@@ -49,9 +49,9 @@ Running `models.getAvailableOfType("classifier")` in `codemode` on this machine 
 
 ## Part 3: Five Good Ways to Use the Local Classifier on This Machine
 
-### 1. Register `oMLX` as a native Pi `classifier` provider (~45 minutes)
+### 1. Register a backend-agnostic Pi `classifier` provider (~45 minutes)
 
-Expose `omlx/OpenJev-Flash-9B-MLX-4bit` through `pi.registerProvider()` (`docs/custom-provider.md#register-mixed-operation-models`) so both `ctx.modelRegistry.classify()` (in extensions) and `models.getAvailableOfType("classifier")` / `models.classify()` (in `codemode`) work everywhere in Pi.
+Expose your configured `/v1/systemone` Jev-like model (`oMLX`, `llama.cpp`, or remote System One server) through `pi.registerProvider()` (`extensions/classifier-provider.ts`, default provider `"jev"`) so both `ctx.modelRegistry.classify()` (in extensions) and `models.getAvailableOfType("classifier")` / `models.classify()` (in `codemode`) work everywhere in Pi.
 
 - **Payoff:** Deletes custom HTTP/retry plumbing from `auto-router.ts` and unlocks local $0 classification for every skill, MCP workflow, and `codemode` script on this machine.
 
@@ -69,7 +69,7 @@ Combine Pi's `jev-router.ts` pattern with an OpenJev stuckness check:
 
 ### 3. Noise-gate `codemode` batch triage for Prow, GitHub PRs, and Web Search (~1 hour)
 
-Once `omlx` is registered in `models`, `codemode` scripts can fan out `models.classify()` over noisy operational data before returning text to the main session:
+Once the classifier provider is registered in `models`, `codemode` scripts can fan out `models.classify()` over noisy operational data before returning text to the main session:
 
 - **Prow / CI triage:** Classify 20 failed build log tails into `infra_flake`, `compile_test_bug`, or `timeout` with confidence scores before reading full logs.
 - **PR comment triage (`address-review-pr`):** Score 30 review comments on `actionable_code_change` (`bool`) + `severity` (`score`), returning only real items into context.
@@ -91,5 +91,5 @@ Your session history has 130 `reviewer` subagent runs. Instead of parsing prose 
 ## Recommended Implementation Order
 
 1. **Quick cleanup (~15 min):** Short-circuit `classifyTurn()` when `escalated` is true in `extensions/auto-router.ts`, remove `tags` and `risk-gate.ts`, and raise raw `escalateAfterRequests` until loop-classification replaces it.
-2. **Provider promotion (~45 min):** Add `extensions/omlx-classifier.ts` calling `pi.registerProvider("omlx", ...)` so `models.getAvailableOfType("classifier")` returns your local OpenJev model in `codemode` and extensions.
+2. **Provider promotion (~45 min):** Add `extensions/classifier-provider.ts` calling `pi.registerProvider(providerId, ...)` so `models.getAvailableOfType("classifier")` returns any configured Jev-like `/v1/systemone` model in `codemode` and extensions.
 3. **Symptom-based escalation (~1 hr):** Replace blind 10-step escalation with the OpenJev `progressing` vs. `looping` classifier triggered on tool errors or long turns.
