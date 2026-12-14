@@ -1,0 +1,235 @@
+/**
+ * classifier-provider — registers a Jev / System One classifier as a Pi
+ * provider, so the model registry can serve `models.classify()` and any
+ * registry-first consumer (extensions/auto-router.ts) without a direct
+ * HTTP client. The classifier speaks the TypeSafe System One protocol
+ * (`/v1/systemone`), served by any Jev-like server — oMLX on macOS,
+ * llama.cpp or vLLM on Linux, or a remote gateway. Everything
+ * machine-specific lives in ~/.pi/agent/auto-router.json (the same file
+ * auto-router reads). Without a usable config the extension registers
+ * nothing and Pi runs unchanged.
+ */
+
+import { readFileSync as readSync } from "node:fs";
+import * as os from "node:os";
+import type {
+	ClassifierAnswer,
+	ClassifierContext,
+	ClassifierModel,
+	ClassifierOptions,
+	ClassifierQuestion,
+	ClassifierResult,
+	ProviderClassifier,
+} from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+const CONFIG_PATH = os.homedir() + "/.pi/agent/auto-router.json";
+
+/** The classifier block of ~/.pi/agent/auto-router.json, with defaults. */
+interface ClassifierConfig {
+	providerId: string;
+	url: string;
+	model: string;
+	key: string;
+	timeoutMs: number;
+	retries: number;
+	contextWindow: number;
+}
+
+/** Read the classifier block over defaults. Null when unusable — the caller
+ * registers nothing. */
+function loadConfig(): ClassifierConfig | null {
+	let raw: string;
+	try {
+		raw = readSync(CONFIG_PATH, "utf8");
+	} catch {
+		return null; // no config: auto-router already warns about this file
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch (error) {
+		console.warn(`pi-classifier-provider: ${CONFIG_PATH} is not valid JSON (${String(error)}) — the classifier provider is not registered.`);
+		return null;
+	}
+	if (typeof parsed !== "object" || parsed === null) {
+		console.warn(`pi-classifier-provider: ${CONFIG_PATH} must contain a JSON object — the classifier provider is not registered.`);
+		return null;
+	}
+	const classifier = (parsed as Record<string, unknown>).classifier;
+	if (classifier !== undefined && (typeof classifier !== "object" || classifier === null)) {
+		console.warn(`pi-classifier-provider: classifier in ${CONFIG_PATH} must be an object — the classifier provider is not registered.`);
+		return null;
+	}
+	const c = (classifier ?? {}) as Record<string, unknown>;
+	if (c.enabled === false) return null; // explicitly off: stay quiet
+	const providerId = typeof c.provider === "string" ? c.provider : "jev";
+	if (!providerId) {
+		console.warn(`pi-classifier-provider: classifier.provider in ${CONFIG_PATH} must be a non-empty string — the classifier provider is not registered.`);
+		return null;
+	}
+	const numberOr = (value: unknown, fallback: number, min: number, max: number): number =>
+		typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+	return {
+		providerId,
+		url: typeof c.url === "string" && c.url ? c.url : "http://127.0.0.1:8000/v1/systemone",
+		model: typeof c.model === "string" && c.model ? c.model : "OpenJev-Flash-9B-MLX-4bit",
+		key: typeof c.key === "string" ? c.key : "",
+		timeoutMs: Math.max(1_000, numberOr(c.timeoutMs, 30_000, 1_000, 600_000)),
+		retries: Math.floor(numberOr(c.retries, 1, 0, 5)),
+		contextWindow: Math.max(1, numberOr(c.contextWindow, 32_768, 1, 100_000_000)),
+	};
+}
+
+const CONFIG = loadConfig();
+
+const isFiniteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+
+/** A probabilities record of finite numbers, or null when any entry is not. */
+function readProbabilities(value: unknown): Record<string, number> | null {
+	if (typeof value !== "object" || value === null) return null;
+	const probabilities: Record<string, number> = {};
+	for (const [key, probability] of Object.entries(value)) {
+		if (!isFiniteNumber(probability)) return null;
+		probabilities[key] = probability;
+	}
+	return Object.keys(probabilities).length > 0 ? probabilities : null;
+}
+
+const argmax = (probabilities: Record<string, number>): string =>
+	Object.entries(probabilities).reduce((best, [key, p]) => (p > best[1] ? [key, p] : best), ["", -Infinity])[0];
+
+/** Confidence for an answer without one: (n * peak - 1) / max(1, n - 1) over
+ * the probabilities. */
+function peakConfidence(answer: Record<string, unknown>, probabilities: number[]): number {
+	if (isFiniteNumber(answer.confidence)) return answer.confidence;
+	const peak = Math.max(0, ...probabilities);
+	return (probabilities.length * peak - 1) / Math.max(1, probabilities.length - 1);
+}
+
+/** One question in the wire form every /v1/systemone server scores. `bool`
+ * becomes a yes/no choice — not all servers implement TypeSafe's `noul` wire
+ * type — and `score` becomes an indexed choice, answered as an expected
+ * value. `choice` passes through unchanged. */
+function wireQuestion(question: ClassifierQuestion): Record<string, unknown> {
+	if (question.type === "bool") {
+		return { type: "choice", instructions: question.instructions, criteria: { yes: question.criteria.true, no: question.criteria.false } };
+	}
+	if (question.type === "score") {
+		return { type: "choice", instructions: question.instructions, criteria: Object.fromEntries(question.criteria.map((criterion, index) => [String(index), criterion])) };
+	}
+	return { type: "choice", instructions: question.instructions, criteria: { ...question.criteria } };
+}
+
+/** One wire answer back into a ClassifierAnswer, or an error message. */
+function readAnswer(id: string, question: ClassifierQuestion, answer: Record<string, unknown>): ClassifierAnswer | string {
+	if (question.type === "choice") {
+		const probabilities = readProbabilities(answer.probabilities);
+		if (!probabilities) return `invalid probabilities for choice question "${id}"`;
+		const choice = typeof answer.choice === "string" ? answer.choice : argmax(probabilities);
+		return { type: "choice", choice, probabilities, confidence: peakConfidence(answer, Object.values(probabilities)) };
+	}
+	if (question.type === "bool") {
+		const probability = (answer as { probabilities?: { yes?: unknown } }).probabilities?.yes;
+		const noul = (answer as { noul?: unknown }).noul;
+		if (isFiniteNumber(probability)) return { type: "bool", probability };
+		if (isFiniteNumber(noul)) return { type: "bool", probability: noul };
+		return `invalid probability for bool question "${id}"`;
+	}
+	// score: a native score answer passes through; indexed-choice probabilities
+	// become the expected value sum(i * p_i).
+	if (answer.type === "score" && isFiniteNumber(answer.score)) {
+		return { type: "score", score: answer.score, confidence: isFiniteNumber(answer.confidence) ? answer.confidence : 0 };
+	}
+	const probabilities = readProbabilities(answer.probabilities);
+	if (!probabilities) return `invalid probabilities for score question "${id}"`;
+	const score = Object.entries(probabilities).reduce((sum, [key, p]) => sum + Number(key) * p, 0);
+	return { type: "score", score, confidence: peakConfidence(answer, Object.values(probabilities)) };
+}
+
+/** Classify over the configured /v1/systemone endpoint. Never throws: every
+ * failure resolves to a ClassifierResult with stopReason "error" (or
+ * "aborted" when the caller's signal aborted). */
+const classify: ProviderClassifier["classify"] = async function (
+	model: ClassifierModel<"typesafe-system-one">,
+	context: ClassifierContext,
+	options?: ClassifierOptions,
+): Promise<ClassifierResult> {
+	const output: ClassifierResult = { api: model.api, provider: model.provider, model: model.id, answers: {}, stopReason: "stop", timestamp: Date.now() };
+	const fail = (message: string): ClassifierResult => {
+		output.stopReason = options?.signal?.aborted ? "aborted" : "error";
+		output.errorMessage = message;
+		return output;
+	};
+	const cfg = CONFIG!;
+	if (context.images?.length && !model.input.includes("image")) {
+		return fail(`classifier model ${model.id} does not accept image input`);
+	}
+	const request = {
+		model: model.id,
+		state: context.state,
+		questions: Object.fromEntries(Object.entries(context.questions).map(([id, question]) => [id, wireQuestion(question)])),
+	};
+	const url = model.baseUrl || cfg.url;
+	let response: Response | undefined;
+	for (let attempt = 0; ; attempt++) {
+		const timeout = AbortSignal.timeout(cfg.timeoutMs);
+		try {
+			response = await fetch(url, {
+				method: "POST",
+				signal: options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+				headers: {
+					"Content-Type": "application/json",
+					...(cfg.key ? { Authorization: `Bearer ${cfg.key}` } : {}),
+				},
+				body: JSON.stringify(request),
+			});
+		} catch (error) {
+			// connection error, timeout, or abort: do not hammer a stuck server
+			return fail(`classifier request failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		if (response.ok) break;
+		// Retry only transient failures; a 400/401/404 will not heal in 2 s.
+		if (response.status !== 429 && response.status < 500) return fail(`classifier responded ${response.status}`);
+		if (attempt >= cfg.retries || options?.signal?.aborted) return fail(`classifier responded ${response.status}`);
+		await new Promise((resolve) => setTimeout(resolve, 2_000));
+	}
+	let body: unknown;
+	try {
+		body = await response!.json();
+	} catch {
+		return fail("classifier returned malformed JSON");
+	}
+	const answers = (body as { answers?: unknown }).answers;
+	if (typeof answers !== "object" || answers === null) return fail("classifier response has no answers object");
+	for (const [id, question] of Object.entries(context.questions)) {
+		const answer = (answers as Record<string, unknown>)[id];
+		if (typeof answer !== "object" || answer === null) return fail(`classifier did not answer question "${id}"`);
+		const parsed = readAnswer(id, question, answer as Record<string, unknown>);
+		if (typeof parsed === "string") return fail(parsed);
+		output.answers[id] = parsed;
+	}
+	return output;
+};
+
+export default function (pi: ExtensionAPI) {
+	if (!CONFIG) return; // unusable config is reported by loadConfig; register nothing
+	pi.registerProvider(CONFIG.providerId, {
+		// Pi requires configured auth before getAvailableOfType lists the model;
+		// a placeholder key satisfies that for keyless local servers.
+		apiKey: CONFIG.key || "local",
+		models: [
+			{
+				type: "classifier",
+				id: CONFIG.model,
+				name: CONFIG.model,
+				api: "typesafe-system-one",
+				baseUrl: CONFIG.url,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: CONFIG.contextWindow,
+			},
+		],
+		classifiers: { "typesafe-system-one": { classify } },
+	});
+}

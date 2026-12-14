@@ -17,6 +17,8 @@ physical model plus a thinking level.
 | `direct` (compaction summaries, `streamSimple`) | workhorse | needs fidelity, not a router guess; a bad compaction silently loses context |
 | `continuation` / `retry` | the model already answering (or that failed); subject to `escalateAfterRequests` below | switching mid-turn discards prompt caches and thinking signatures |
 | continuation with ≥ `escalateAfterRequests` replies on workhorse/researcher | the strong model | a turn that keeps going on a small model is struggling; one cache miss beats an endless turn. Auditor turns are exempt (judge models legitimately take long turns); past the switch, sticky keeps the turn on the strong model |
+| continuation with ≥ `loopGate.afterRequests` answers or ≥ `loopGate.afterErrors` failed tool results, `loopGate` enabled, P(looping) ≥ `loopGate.threshold` | the strong model | symptom-based escalation: the classifier reads a short trace of the turn and catches a stuck one before the blunt answer count does; any other verdict — outage included — stays sticky (see [Loop gate](#loop-gate-loopgate)) |
+| new follow-up message on the same task, `stickySession` enabled, P(new_topic) < `pivotThreshold` | the previous turn's model | the prompt cache is worth more than a marginal verdict change; the same pass answers a topic-pivot question (see [Session stickiness](#session-stickiness-stickysession)) |
 | continuation with ≥ `frontier.afterRequests` replies, frontier configured | the frontier model, while the month's budget lasts | the marathon backstop: the turn has outrun the free tiers, and the frontier is the last capability rung — gated by the monthly request pool |
 | new user message at level `max`, frontier configured | the frontier model | deliberate human escalation; the classifier is never asked, because no verdict can justify the price |
 | steering mid-turn | the turn's stored decision | a second classification costs latency and the turn already has context |
@@ -27,7 +29,11 @@ physical model plus a thinking level.
 Selected level `high`/`max` (and `xhigh` for providers using it) always forces an
 escalation — the strong model, or the frontier model for `max` when a `frontier`
 block is configured — Ctrl+P remains a deliberate escalation, and it suppresses
-the judgment and research routes too. Precedence among classifier
+the judgment and research routes too. The outcome is fixed, so the classifier
+is not even asked: without a `tags` block the escalated fresh turn short-circuits
+straight to the strong model with no classification call (a `manual high
+escalation` log note); with tags on, the same pass still runs so the configured
+guardrail tags are logged. Precedence among classifier
 verdicts: complex > judgment > research > workhorse. A judgment request that is
 also complex goes to the strong model; judgment beats research so audit requests
 do not land on the research model. The judgment question is sent only when
@@ -74,6 +80,41 @@ flowchart LR
     G -->|"no: log the cap once per turn"| S
     M["human selects level max"] --> F
 ```
+
+### Loop gate (`loopGate`)
+
+The optional `loopGate` block (absent or `enabled: false` = today's behavior)
+catches turns the blunt answer count misses: a turn can be stuck well before
+`escalateAfterRequests` — repeating a failing command, oscillating between
+edits — or keep making requests without ever tripping the deterministic rung.
+After `afterRequests` answers (default 12) in one turn, or `afterErrors`
+failed tool results (default 2), the router sends the classifier a short trace
+of the last six messages of the turn (capped at 2,000 chars) and one question:
+`progressing` or `looping`. `P(looping) >= threshold` (default 0.7) escalates
+the turn to the strong model with a `loopGate escalated (pLooping=...)` log
+note; anything else — a classifier outage included — keeps the sticky model
+(fail open). The check is a single attempt capped at 5 s, never retried, so a
+down classifier cannot stall a continuation loop. Every check records
+`lastLoopCheckAt` (the answer count) in the state, and the next check waits
+`cooldownRequests` more answers (default 6), so a progressing turn is not
+re-asked on every request. Turns already on the strong, auditor, or frontier
+model never consult the gate, and the deterministic rungs always run first.
+
+### Session stickiness (`stickySession`)
+
+The optional `stickySession` block (absent or `enabled: false` = today's
+behavior) keeps the previous turn's model across follow-up prompts on the same
+task, preserving its prompt cache. On a non-escalated fresh turn with a model
+in the state, the same classifier pass answers one extra `pivot` question —
+`same_task` or `new_topic` — comparing the prompt against the previous turn's
+prompt (`previous_prompt`, truncated to 4,000 chars); zero extra HTTP calls.
+`P(new_topic) < pivotThreshold` (default 0.6) keeps the previous model, logged
+as `stickySession kept model (pPivot=...)`, with one override: a complex
+verdict (`pComplex >= threshold`) still routes to the strong model when the
+kept model is the workhorse. A pivot at or above the threshold — or a missing
+pivot answer — routes by the fresh verdict alone. Session struggle memory can
+still promote a kept model to the strong model, and `promoteLongAt` never
+fires on a kept model.
 
 ### Fresh-turn promotion (`promoteLongAt`)
 
@@ -268,6 +309,14 @@ pass — no tokens are generated, so answer latency is prompt-prefill-bound. One
 call answers the questions (complexity, research, plus judgment when
 `models.auditor` is set) with probabilities; the router routes on `P ≥ threshold` (default 0.5, deliberately untuned — the decision log
 exists to tune it with real traffic).
+
+Dispatch is registry-first: when a classifier is registered as a provider
+(`extensions/classifier-provider.ts`, any Jev-like `/v1/systemone` server —
+`oMLX`, `llama.cpp`, `vLLM`, or a remote gateway — under the `classifier.provider`
+id, default `"jev"`), the router asks through `ctx.modelRegistry.classify()` so
+credentials, headers, and retries live in one place. When the registry has no
+matching classifier model, the router posts directly to `classifier.url` —
+the standalone path unit tests use, and the automatic fallback.
 
 When a `tags` block is enabled in the config, the **same pass** also answers
 up to five binary guardrail questions — `touches_auth`, `touches_database`,
@@ -477,21 +526,28 @@ shows borderline (0.4–0.6) probabilities piling up.
  *                                            `complex` or high/max/xhigh level -> strong
  *                                            `standard` otherwise        -> workhorse
  *                                          (level `max` with a configured frontier
- *                                           skips the classifier and goes frontier)
+ *                                           skips the classifier and goes frontier;
+ *                                           any escalated level without guardrail
+ *                                           tags skips it too — the outcome is fixed)
+ *   follow-up on the same task         -> stickySession keeps the previous
+ *                                        turn's model while the topic holds
  *   classifier unavailable            -> falls back to the thinking-level map
  *
  * The classifier speaks the TypeSafe System One protocol (`/v1/systemone`),
- * served by oMLX on macOS or llama.cpp >= 0.6.0 on Linux (see README).
- * Everything machine-specific lives in ~/.pi/agent/auto-router.json — never
- * in this repo. Without a config file the extension registers nothing and Pi
- * runs unchanged.
+ * served by any Jev-like server — oMLX on macOS, llama.cpp >= 0.6.0 or vLLM
+ * on Linux, or a remote gateway (see README). When the classifier is
+ * registered as a provider (extensions/classifier-provider.ts), the model
+ * registry answers the classification calls; otherwise the router posts
+ * directly to classifier.url. Everything machine-specific lives in
+ * ~/.pi/agent/auto-router.json — never in this repo. Without a config file
+ * the extension registers nothing and Pi runs unchanged.
  */
 
 import { appendFile, mkdir } from "node:fs/promises";
 import { readFileSync as readSync } from "node:fs";
 import { dirname } from "node:path";
 import * as os from "node:os";
-import type { Message } from "@earendil-works/pi-ai";
+import type { ClassifierApi, ClassifierModel, ClassifierQuestion, Message } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ModelRoute, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
 
 const CONFIG_PATH = os.homedir() + "/.pi/agent/auto-router.json";
@@ -512,7 +568,7 @@ interface Config {
 		/** Optional judgment/audit tier; omit to route such prompts to the workhorse. */
 		auditor?: string;
 	};
-	classifier: { url: string; model: string; key: string; timeoutMs: number; retries: number };
+	classifier: { provider: string; url: string; model: string; key: string; timeoutMs: number; retries: number };
 	/** Route up when P(option) is at least this. */
 	threshold: number;
 	/** Promote a fresh workhorse verdict to the strong model when its pComplex
@@ -537,6 +593,26 @@ interface Config {
 	/** Optional multi-label guardrail tags: binary questions answered in the
 	 * same classifier pass and logged per fresh turn. Absent = today's behavior. */
 	tags?: { enabled: boolean; list: string[] };
+	/** Optional mid-turn loop gate: a classifier check for looping turns that
+	 * escalates to the strong model. Absent = today's behavior. */
+	loopGate?: {
+		enabled: boolean;
+		/** Minimum model answers in this turn before checking for looping. */
+		afterRequests: number;
+		/** Minimum failed tool results in this turn for an early check. */
+		afterErrors: number;
+		/** Escalate to strong when P(looping) is at least this. */
+		threshold: number;
+		/** Minimum additional answers before re-checking after a verdict. */
+		cooldownRequests: number;
+	};
+	/** Optional session stickiness: keep the previous turn's model for
+	 * follow-up prompts on the same task. Absent = today's behavior. */
+	stickySession?: {
+		enabled: boolean;
+		/** Re-route only when P(new_topic) is at least this. */
+		pivotThreshold: number;
+	};
 }
 
 /** One binary guardrail question per tag; names are the config key and the
@@ -639,12 +715,39 @@ function loadConfig(): Config | null {
 	if (tagsValue !== undefined && !tags) {
 		console.warn(`pi-auto-router: tags in ${CONFIG_PATH} needs "enabled": true and a non-empty "list" of known tags — ignoring guardrail tags.`);
 	}
+	const numberOr = (value: unknown, fallback: number, min: number, max: number): number =>
+		typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+	// Mid-turn loop gate and session stickiness follow the tags pattern: an
+	// optional block that is present only when enabled === true; any other
+	// shape warns once and means "today's behavior".
+	const loopGateValue = parsedObject.loopGate;
+	const loopGateObject = (typeof loopGateValue === "object" && loopGateValue !== null ? loopGateValue : {}) as Record<string, unknown>;
+	const loopGate =
+		loopGateValue !== null && typeof loopGateValue === "object" && loopGateObject.enabled === true
+			? {
+				enabled: true as const,
+				afterRequests: numberOr(loopGateObject.afterRequests, 12, 0, 100),
+				afterErrors: numberOr(loopGateObject.afterErrors, 2, 0, 100),
+				threshold: numberOr(loopGateObject.threshold, 0.7, 0, 1),
+				cooldownRequests: numberOr(loopGateObject.cooldownRequests, 6, 0, 100),
+			}
+			: undefined;
+	if (loopGateValue !== undefined && !loopGate) {
+		console.warn(`pi-auto-router: loopGate in ${CONFIG_PATH} needs "enabled": true — ignoring the loop gate.`);
+	}
+	const stickyValue = parsedObject.stickySession;
+	const stickyObject = (typeof stickyValue === "object" && stickyValue !== null ? stickyValue : {}) as Record<string, unknown>;
+	const stickySession =
+		stickyValue !== null && typeof stickyValue === "object" && stickyObject.enabled === true
+			? { enabled: true as const, pivotThreshold: numberOr(stickyObject.pivotThreshold, 0.6, 0, 1) }
+			: undefined;
+	if (stickyValue !== undefined && !stickySession) {
+		console.warn(`pi-auto-router: stickySession in ${CONFIG_PATH} needs "enabled": true — ignoring session stickiness.`);
+	}
 	if (!provider || !workhorse || !strong) {
 		console.warn(`pi-auto-router: ${CONFIG_PATH} needs non-empty provider, models.workhorse and models.strong — the virtual model is not registered.`);
 		return null;
 	}
-	const numberOr = (value: unknown, fallback: number, min: number, max: number): number =>
-		typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
 	// Defaults calibrated 2026-12-11: 50 requests keeps the auto-rung to a
 	// marathon backstop (only 3.3% of historical turns reach it); $300/month at
 	// an assumed $2/request allows 150 frontier requests.
@@ -661,6 +764,7 @@ function loadConfig(): Config | null {
 		provider,
 		models: { workhorse, strong, researcher, ...(auditor ? { auditor } : {}) },
 		classifier: {
+			provider: typeof classifier.provider === "string" && classifier.provider ? classifier.provider : "jev",
 			url: typeof classifier.url === "string" ? classifier.url : "http://127.0.0.1:8000/v1/systemone",
 			model: typeof classifier.model === "string" ? classifier.model : "OpenJev-Flash-9B-MLX-4bit",
 			key: typeof classifier.key === "string" ? classifier.key : "",
@@ -675,6 +779,8 @@ function loadConfig(): Config | null {
 		maxTokens: Math.max(1, numberOr(parsedObject.maxTokens, 65_536, 1, 10_000_000)),
 		...(frontier ? { frontier } : {}),
 		...(tags ? { tags } : {}),
+		...(loopGate ? { loopGate } : {}),
+		...(stickySession ? { stickySession } : {}),
 	};
 }
 
@@ -693,6 +799,9 @@ interface RouterState {
 	/** Multi-label guardrail tags from this turn's classifier pass; present
 	 * only when tags are enabled in the config. */
 	tags?: Record<string, "yes" | "no" | "unknown">;
+	/** Model answers at the last loopGate check, so a fresh verdict is not
+	 * re-asked every request. */
+	lastLoopCheckAt?: number;
 }
 
 /** Classifier answers for a new user message. pJudgment is present only when
@@ -701,6 +810,9 @@ interface Verdict {
 	pComplex: number;
 	pResearch: number;
 	pJudgment?: number;
+	/** P(new_topic) from the stickySession pivot question; present only when a
+	 * previous turn's model exists and stickySession is enabled. */
+	pPivot?: number;
 	/** Multi-label guardrail tags from the same pass; present only when tags
 	 * are enabled. A dropped answer is "unknown" — never a retry. */
 	tags?: Record<string, "yes" | "no" | "unknown">;
@@ -731,21 +843,59 @@ function isSteering(messages: readonly Message[]): boolean {
 	return false;
 }
 
+/** Index of the last user message, or -1 when there is none. */
+function lastUserIndex(messages: readonly Message[]): number {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (messages[i].role === "user") return i;
+	}
+	return -1;
+}
+
 /** Model answers since the last user message — one per request this turn. A
  * long-running turn on a small model is the struggle signal for escalation. */
 function answersThisTurn(messages: readonly Message[]): number {
-	let lastUser = -1;
-	for (let i = messages.length - 1; i >= 0; i--) {
-		if (messages[i].role === "user") {
-			lastUser = i;
-			break;
-		}
-	}
 	let count = 0;
-	for (let i = lastUser + 1; i < messages.length; i++) {
+	for (let i = lastUserIndex(messages) + 1; i < messages.length; i++) {
 		if (messages[i].role === "assistant") count++;
 	}
 	return count;
+}
+
+/** Text of the second-most-recent user message — the previous turn's prompt,
+ * for the stickySession topic-pivot question. */
+function previousUserText(messages: readonly Message[]): string {
+	const content = messages.filter((message) => message.role === "user").at(-2)?.content ?? "";
+	const text = typeof content === "string" ? content : content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+	return text.slice(0, 4_000);
+}
+
+/** Failed tool results since the last user message — the early loop signal. */
+function toolErrorsThisTurn(messages: readonly Message[]): number {
+	let count = 0;
+	for (let i = lastUserIndex(messages) + 1; i < messages.length; i++) {
+		const message = messages[i];
+		if (message.role === "toolResult" && message.isError === true) count++;
+	}
+	return count;
+}
+
+/** A compact trace of the last few messages this turn, for the loop check. */
+function recentTurnTrace(messages: readonly Message[]): string {
+	const lines: string[] = [];
+	for (const message of messages.slice(lastUserIndex(messages) + 1).slice(-6)) {
+		if (message.role === "assistant") {
+			const text = typeof message.content === "string"
+				? message.content
+				: message.content.flatMap((block) => (block.type === "text" ? [block.text] : block.type === "toolCall" ? [block.name] : [])).join(" ");
+			lines.push(`assistant: ${text.slice(0, 200)}`);
+		} else if (message.role === "toolResult") {
+			// Test fixtures carry plain strings; real results carry text blocks.
+			const content = message.content as string | { type: string; text?: string }[];
+			const text = (typeof content === "string" ? content : content.flatMap((block) => (block.type === "text" ? [block.text ?? ""] : [])).join(" ")).slice(0, 200);
+			lines.push(`toolResult ${message.toolName}${message.isError ? " (error)" : ""}: ${text}`);
+		}
+	}
+	return lines.join("\n").slice(0, 2_000);
 }
 
 /** Append one decision line. Fire-and-forget: logging must never fail a turn. */
@@ -777,9 +927,16 @@ function readTags(
 	return tags;
 }
 
-async function classifyOnce(prompt: string, signal: AbortSignal | undefined): Promise<Response> {
+/** One System One POST to the configured classifier endpoint. */
+async function postClassifier(
+	state: Record<string, string>,
+	questions: Record<string, unknown>,
+	instructions: string,
+	signal: AbortSignal | undefined,
+	timeoutMs: number,
+): Promise<Response> {
 	const cfg = CONFIG!.classifier;
-	const timeout = AbortSignal.timeout(cfg.timeoutMs);
+	const timeout = AbortSignal.timeout(timeoutMs);
 	return fetch(cfg.url, {
 		method: "POST",
 		signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -787,69 +944,135 @@ async function classifyOnce(prompt: string, signal: AbortSignal | undefined): Pr
 			"Content-Type": "application/json",
 			...(cfg.key ? { Authorization: `Bearer ${cfg.key}` } : {}),
 		},
-		body: JSON.stringify({
-			model: cfg.model,
-			state: { prompt },
-			instructions: "You judge software engineering work requests.",
-			questions: {
-				complexity: {
-					type: "choice",
-					instructions: "How demanding is the software engineering work requested in `prompt`?",
-					criteria: {
-						standard: "Ordinary features, fixes, reviews, or questions",
-						complex: "Subtle design, cross-cutting changes, or hard debugging",
-					},
-				},
-				research: {
-					type: "choice",
-					instructions: "Does the work in `prompt` need web research?",
-					criteria: {
-						self_contained: "All needed information is in the prompt, the session, or the codebase",
-						web_research: "The work needs searching the web, external docs, or references outside the session",
-					},
-				},
-				...(CONFIG!.models.auditor
-					? {
-						judgment: {
-							type: "choice",
-							instructions: "Does the work in `prompt` ask for evaluation, verification, or judgment of existing content, answers, or claims?",
-							criteria: {
-								do_work: "The prompt asks to build, fix, explain, or research something",
-								judgment: "The prompt asks to evaluate, verify, audit, or judge existing work, answers, or claims",
-							},
-						},
-					}
-					: {}),
-				...(CONFIG!.tags
-					? Object.fromEntries(CONFIG!.tags.list.map((tag) => [tag, TAG_QUESTIONS[tag]]))
-					: {}),
-			},
-		}),
+		body: JSON.stringify({ model: cfg.model, state, instructions, questions }),
 	});
 }
 
-/** Classify the new user message. Null when unavailable. */
-async function classifyTurn(request: RouterRequest): Promise<Verdict | null> {
+/** The classifier model registered as a provider (see
+ * extensions/classifier-provider.ts), when the registry has one. */
+function findClassifier(ctx: ExtensionContext): ClassifierModel<ClassifierApi> | undefined {
+	return ctx?.modelRegistry?.findOfType?.("classifier", CONFIG!.classifier.provider, CONFIG!.classifier.model);
+}
+
+/** The question set for a fresh turn: the two routing questions, judgment
+ * when an auditor exists, tags when enabled, and the stickySession pivot
+ * question for a follow-up with a previous model to keep. */
+function freshQuestions(withPivot: boolean): Record<string, ClassifierQuestion> {
+	return {
+		complexity: {
+			type: "choice",
+			instructions: "How demanding is the software engineering work requested in `prompt`?",
+			criteria: {
+				standard: "Ordinary features, fixes, reviews, or questions",
+				complex: "Subtle design, cross-cutting changes, or hard debugging",
+			},
+		},
+		research: {
+			type: "choice",
+			instructions: "Does the work in `prompt` need web research?",
+			criteria: {
+				self_contained: "All needed information is in the prompt, the session, or the codebase",
+				web_research: "The work needs searching the web, external docs, or references outside the session",
+			},
+		},
+		...(CONFIG!.models.auditor
+			? {
+				judgment: {
+					type: "choice",
+					instructions: "Does the work in `prompt` ask for evaluation, verification, or judgment of existing content, answers, or claims?",
+					criteria: {
+						do_work: "The prompt asks to build, fix, explain, or research something",
+						judgment: "The prompt asks to evaluate, verify, audit, or judge existing work, answers, or claims",
+					},
+				},
+			}
+			: {}),
+		...(CONFIG!.tags
+			? Object.fromEntries(CONFIG!.tags.list.map((tag) => [tag, TAG_QUESTIONS[tag]]))
+			: {}),
+		...(withPivot
+			? {
+				pivot: {
+					type: "choice",
+					instructions: "Is the work in `prompt` a continuation of `previous_prompt` or a new task?",
+					criteria: {
+						same_task: "Follow-up, refinement, next step, or question on the current task",
+						new_topic: "Unrelated task, major architectural pivot, or brand-new problem",
+					},
+				},
+			}
+			: {}),
+	};
+}
+
+/** Extract the routing probabilities and tag values from one System One
+ * answers object — shared by the registry and fetch paths. */
+function readAnswers(answers: unknown): {
+	pComplex: unknown;
+	pResearch: unknown;
+	pJudgment: unknown;
+	pPivot: unknown;
+	tags?: Record<string, "yes" | "no" | "unknown">;
+} {
+	const parsed = (answers ?? {}) as {
+		complexity?: { probabilities?: { complex?: unknown } };
+		research?: { probabilities?: { web_research?: unknown } };
+		judgment?: { probabilities?: { judgment?: unknown } };
+		pivot?: { probabilities?: { new_topic?: unknown } };
+	} & { [tag: string]: unknown };
+	return {
+		pComplex: parsed.complexity?.probabilities?.complex,
+		pResearch: parsed.research?.probabilities?.web_research,
+		pJudgment: parsed.judgment?.probabilities?.judgment,
+		pPivot: parsed.pivot?.probabilities?.new_topic,
+		...(CONFIG!.tags ? { tags: readTags(parsed, CONFIG!.tags.list, CONFIG!.threshold) } : {}),
+	};
+}
+
+/** A complete verdict from raw answers, or null when the two required
+ * probabilities are missing. */
+function verdictFrom(answers: unknown): Verdict | null {
+	const { pComplex, pResearch, pJudgment, pPivot, ...tagValues } = readAnswers(answers);
+	if (!isProb(pComplex) || !isProb(pResearch)) return null;
+	return {
+		pComplex,
+		pResearch,
+		...(isProb(pJudgment) ? { pJudgment } : {}),
+		...(isProb(pPivot) ? { pPivot } : {}),
+		...tagValues,
+	};
+}
+
+/** Classify the new user message. Null when unavailable. Registry-first: a
+ * classifier registered as a provider answers through models.classify();
+ * otherwise the router posts to classifier.url directly. */
+async function classifyTurn(request: RouterRequest, ctx: ExtensionContext): Promise<Verdict | null> {
 	const prompt = lastUserText(request.messages).slice(0, 16_000);
 	if (!prompt) return null;
+	// stickySession: a follow-up prompt with a previous model to keep gets the
+	// pivot question answered in the same pass — no extra call. Escalated
+	// levels never reach this branch's pivot (the outcome is fixed anyway).
+	const prevText =
+		CONFIG!.stickySession?.enabled === true &&
+		request.state?.model !== undefined &&
+		!["high", "max", "xhigh"].includes(request.thinkingLevel)
+			? previousUserText(request.messages)
+			: "";
+	const state: Record<string, string> = prevText ? { previous_prompt: prevText, prompt } : { prompt };
+	const questions = freshQuestions(prevText !== "");
+	const classifierModel = findClassifier(ctx);
+	if (classifierModel && typeof ctx.modelRegistry.classify === "function") {
+		const result = await ctx.modelRegistry.classify(classifierModel, { state, questions }, { signal: request.signal });
+		return result.stopReason === "stop" ? verdictFrom(result.answers) : null;
+	}
 	for (let attempt = 0; ; attempt++) {
 		try {
-			const response = await classifyOnce(prompt, request.signal);
+			const response = await postClassifier(state, questions, "You judge software engineering work requests.", request.signal, CONFIG!.classifier.timeoutMs);
 			// Retry only transient failures; a 400/401/404 will not heal in 2 s.
 			if (!response.ok && response.status !== 429 && response.status < 500) return null;
 			if (response.ok) {
-				const body = (await response.json()) as {
-					answers?: {
-						complexity?: { probabilities?: { complex?: unknown } };
-						research?: { probabilities?: { web_research?: unknown } };
-						judgment?: { probabilities?: { judgment?: unknown } };
-					} & { [tag: string]: unknown };
-				};
-				const answers = body.answers;
-				const pComplex = answers?.complexity?.probabilities?.complex;
-				const pResearch = answers?.research?.probabilities?.web_research;
-				const pJudgment = answers?.judgment?.probabilities?.judgment;
-				const tagValues = CONFIG!.tags ? { tags: readTags(answers, CONFIG!.tags.list, CONFIG!.threshold) } : {};
+				const body = (await response.json()) as { answers?: unknown };
+				const { pComplex, pResearch, pJudgment, pPivot, ...tagValues } = readAnswers(body.answers);
 				// A judgment answer is required only when an auditor tier exists. A
 				// 200 that omits it gets one bounded retry (malformed body); if the
 				// server consistently drops the question, use the two answers we
@@ -857,11 +1080,11 @@ async function classifyTurn(request: RouterRequest): Promise<Verdict | null> {
 				// a bare `continue` here used to bypass the retry bound and hang).
 				if (isProb(pComplex) && isProb(pResearch)) {
 					if (isProb(pJudgment) || !CONFIG!.models.auditor) {
-						return { pComplex, pResearch, ...(isProb(pJudgment) ? { pJudgment } : {}), ...tagValues };
+						return { pComplex, pResearch, ...(isProb(pJudgment) ? { pJudgment } : {}), ...(isProb(pPivot) ? { pPivot } : {}), ...tagValues };
 					}
 					if (attempt >= CONFIG!.classifier.retries) {
-						console.warn("pi-auto-router: classifier dropped the judgment answer; routing without judgment.");
-						return { pComplex, pResearch, ...tagValues };
+							console.warn("pi-auto-router: classifier dropped the judgment answer; routing without judgment.");
+							return { pComplex, pResearch, ...(isProb(pPivot) ? { pPivot } : {}), ...tagValues };
 					}
 				}
 			}
@@ -870,6 +1093,40 @@ async function classifyTurn(request: RouterRequest): Promise<Verdict | null> {
 		}
 		if (attempt >= CONFIG!.classifier.retries) return null;
 		await new Promise((resolve) => setTimeout(resolve, 2_000));
+	}
+}
+
+/** One loopGate check: is this turn progressing or looping? Null when the
+ * classifier cannot say. Single attempt with a 5 s cap, no retry — never
+ * stall a continuation loop when the classifier is down. */
+async function classifyLoop(trace: string, signal: AbortSignal | undefined, ctx: ExtensionContext): Promise<number | null> {
+	if (!trace) return null;
+	const questions: Record<string, ClassifierQuestion> = {
+		progress: {
+			type: "choice",
+			instructions: "Does the recent turn trace in `trace` show forward progress or a loop?",
+			criteria: {
+				progressing: "Reading new files, making forward progress, or fixing distinct issues",
+				looping: "Repeating failed commands or edits, oscillating, or stuck on the same error",
+			},
+		},
+	};
+	try {
+		let probabilities: { progressing?: unknown; looping?: unknown } | undefined;
+		const classifierModel = findClassifier(ctx);
+		if (classifierModel && typeof ctx.modelRegistry.classify === "function") {
+			const result = await ctx.modelRegistry.classify(classifierModel, { state: { trace }, questions }, { signal });
+			if (result.stopReason !== "stop") return null;
+			probabilities = (result.answers.progress as { probabilities?: { progressing?: unknown; looping?: unknown } } | undefined)?.probabilities;
+		} else {
+			const response = await postClassifier({ trace }, questions, "You judge agent turn progress.", signal, Math.min(CONFIG!.classifier.timeoutMs, 5_000));
+			if (!response.ok) return null;
+			const body = (await response.json()) as { answers?: { progress?: { probabilities?: { progressing?: unknown; looping?: unknown } } } };
+			probabilities = body.answers?.progress?.probabilities;
+		}
+		return isProb(probabilities?.looping) ? probabilities.looping : null;
+	} catch {
+		return null;
 	}
 }
 
@@ -1054,6 +1311,31 @@ export default function (pi: ExtensionAPI) {
 					const escalatedState = request.state ? { ...request.state, model: target, ...(capped ? { frontierCapNoted: true } : {}) } : request.state;
 					return routeTo(request, ctx, target, escalatedState, sticky.thinkingLevel ?? request.thinkingLevel);
 				}
+				// loopGate: a turn that is not long enough for the deterministic rung
+				// can still be stuck — repeated tool errors or an oscillating trace. One
+				// bounded classifier check escalates it to the strong model; a missing
+				// or "progressing" verdict fails open to the sticky model.
+				const loopGate = CONFIG!.loopGate;
+				if (
+					loopGate &&
+					stickyFull !== CONFIG!.models.strong &&
+					stickyFull !== CONFIG!.frontier?.model &&
+					stickyFull !== CONFIG!.models.auditor &&
+					(answers >= loopGate.afterRequests || toolErrorsThisTurn(request.messages) >= loopGate.afterErrors)
+				) {
+					const lastCheck = request.state?.lastLoopCheckAt;
+					if (lastCheck === undefined || answers - lastCheck >= loopGate.cooldownRequests) {
+						const pLooping = await classifyLoop(recentTurnTrace(request.messages), request.signal, ctx);
+						const loopState: RouterState = cappedState
+							? { ...cappedState, lastLoopCheckAt: answers }
+							: { pComplex: null, pResearch: null, pJudgment: null, model: stickyFull, source: "state", lastLoopCheckAt: answers };
+						if (pLooping !== null && pLooping >= loopGate.threshold) {
+							log({ reason: request.reason, source: "state", routed: CONFIG!.models.strong, note: `loopGate escalated (pLooping=${pLooping})` });
+							return routeTo(request, ctx, CONFIG!.models.strong, { ...loopState, model: CONFIG!.models.strong }, sticky.thinkingLevel ?? request.thinkingLevel);
+						}
+						return routeTo(request, ctx, stickyFull, loopState, sticky.thinkingLevel ?? request.thinkingLevel);
+					}
+				}
 				return routeTo(request, ctx, stickyFull, cappedState, sticky.thinkingLevel ?? request.thinkingLevel);
 			}
 			// Steering mid-turn: reuse the turn's stored decision instead of paying
@@ -1073,10 +1355,26 @@ export default function (pi: ExtensionAPI) {
 			// New user message: the decision model judges the work. A selected
 			// high/max/xhigh level counts as a deliberate escalation and overrides `standard`.
 			const escalated = ["high", "max", "xhigh"].includes(request.thinkingLevel);
-			const verdict = await classifyTurn(request);
+			// Without guardrail tags the classifier cannot change this outcome — the
+			// escalated level forces the strong model and suppresses every other
+			// route — so it is not asked. With tags on, the same pass still runs so
+			// the configured guardrail tags are logged.
+			if (escalated && !CONFIG.tags) {
+				const manualState: RouterState = { pComplex: null, pResearch: null, pJudgment: null, model: CONFIG.models.strong, source: "state" };
+				log({
+					reason: request.reason,
+					source: "state",
+					routed: CONFIG.models.strong,
+					escalated: true,
+					promptChars: lastUserText(request.messages).length,
+					note: "manual high escalation",
+				});
+				return routeTo(request, ctx, CONFIG.models.strong, manualState);
+			}
+			const verdict = await classifyTurn(request, ctx);
 			let model: string;
 			let source: RouterState["source"];
-			let promotedLong = false;
+			let note: string | undefined;
 			if (verdict === null) {
 				model = BY_LEVEL[request.thinkingLevel] ?? CONFIG.models.workhorse;
 				source = "fallback";
@@ -1096,18 +1394,36 @@ export default function (pi: ExtensionAPI) {
 							? CONFIG.models.strong
 							: CONFIG.models.workhorse;
 				source = "classifier";
+				// stickySession: a follow-up the classifier says is on the same task
+				// keeps the previous turn's model — the prompt cache is worth more
+				// than a marginal verdict change. A complex verdict only overrides
+				// the keep when the kept model is the workhorse.
+				const kept =
+					CONFIG.stickySession &&
+					request.state?.model &&
+					verdict.pPivot !== undefined &&
+					verdict.pPivot < CONFIG.stickySession.pivotThreshold &&
+					!(verdict.pComplex >= CONFIG.threshold && request.state.model === CONFIG.models.workhorse);
+				if (kept) {
+					model = request.state!.model;
+					note = `stickySession kept model (pPivot=${verdict.pPivot})`;
+				}
 				// Fresh-turn promotion: a borderline-complex workhorse verdict predicts
-				// a long turn, so start it on the strong model now.
-				const promoted = predictedLongModel(model, verdict.pComplex, CONFIG.promoteLongAt, CONFIG.models.workhorse, CONFIG.models.strong);
-				promotedLong = promoted !== model;
-				model = promoted;
+				// a long turn, so start it on the strong model now. A kept model is a
+				// cache decision and is not promoted.
+				if (!kept) {
+					const promoted = predictedLongModel(model, verdict.pComplex, CONFIG.promoteLongAt, CONFIG.models.workhorse, CONFIG.models.strong);
+					if (promoted !== model) {
+						model = promoted;
+						note = "predicted long turn";
+					}
+				}
 			}
 			// Session struggle memory: if this model already ran two or more long
 			// turns in this session (each user correction resets the per-turn
 			// counter, so the repeats are invisible to it), start the new turn on
 			// the strong model. Free tiers only; the frontier stays out of reach.
 			const struggle = verdict ? struggleRepeats(request.messages, CONFIG.escalateAfterRequests) : null;
-			let struggleNote: string | undefined;
 			if (
 				struggle &&
 				// Both sides are full "provider/model-id" strings: real assistant
@@ -1115,7 +1431,7 @@ export default function (pi: ExtensionAPI) {
 				struggle.model === model &&
 				model !== CONFIG.models.strong
 			) {
-				struggleNote = `session struggle memory: ${struggle.count} long turns on ${model}`;
+				note = `session struggle memory: ${struggle.count} long turns on ${model}`;
 				model = CONFIG.models.strong;
 			}
 			const state: RouterState = {
@@ -1136,8 +1452,7 @@ export default function (pi: ExtensionAPI) {
 				pJudgment: state.pJudgment,
 				promptChars: lastUserText(request.messages).length,
 				...(state.tags ? { tags: state.tags } : {}),
-				...(promotedLong ? { note: "predicted long turn" } : {}),
-				...(struggleNote ? { note: struggleNote } : {}),
+				...(note ? { note } : {}),
 			});
 			return routeTo(request, ctx, model, state);
 		},

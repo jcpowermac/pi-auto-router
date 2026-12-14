@@ -32,7 +32,7 @@ writeFileSync(join(tmpDir, "tsconfig.json"), JSON.stringify({
 		module: "nodenext", moduleResolution: "nodenext", skipLibCheck: true,
 		paths: Object.fromEntries(Object.entries(types).map(([k, v]) => [k, [v]])),
 	},
-	files: [join(import.meta.dirname, "..", "extensions", "auto-router.ts"), join(import.meta.dirname, "..", "extensions", "risk-gate.ts")],
+	files: [join(import.meta.dirname, "..", "extensions", "auto-router.ts"), join(import.meta.dirname, "..", "extensions", "risk-gate.ts"), join(import.meta.dirname, "..", "extensions", "classifier-provider.ts")],
 }, null, "\t"));
 
 try {

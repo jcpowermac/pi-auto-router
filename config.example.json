@@ -15,11 +15,15 @@
 		"assumedCostPerRequestUsd": 2
 	},
 	"classifier": {
+		"$comment": "Any Jev-like /v1/systemone server — oMLX, llama.cpp, vLLM, or a remote gateway. provider is the Pi provider id the classifier registers under (extensions/classifier-provider.ts); keep it distinct from your chat providers. key is only needed when your classifier server requires auth. enabled: false unregisters the provider.",
+		"provider": "jev",
+		"enabled": true,
 		"url": "http://127.0.0.1:8000/v1/systemone",
 		"model": "OpenJev-Flash-9B-MLX-4bit",
 		"key": "",
 		"timeoutMs": 30000,
-		"retries": 1
+		"retries": 1,
+		"contextWindow": 32768
 	},
 	"threshold": 0.5,
 	"riskGate": {
@@ -32,12 +36,25 @@
 		"onClassifierDown": "allow"
 	},
 	"tags": {
-		"$comment": "Optional multi-label guardrail tags, logged per fresh turn (see doc/design.md). Answered in the same classifier pass — no extra call. A tag answer is P(yes) >= threshold -> yes, below -> no; a missing or wrong-typed answer logs \"unknown\" and never fails, retries, or reroutes the turn. Unknown names in list are dropped with one warning; an empty list after filtering disables tags. Delete the block for today's behavior.",
-		"enabled": true,
+		"$comment": "Optional multi-label guardrail tags, logged per fresh turn (see doc/design.md). Answered in the same classifier pass — no extra call. A tag answer is P(yes) >= threshold -> yes, below -> no; a missing or wrong-typed answer logs \"unknown\" and never fails, retries, or reroutes the turn. Unknown names in list are dropped with one warning; an empty list after filtering disables tags. Off by default — set enabled true to log tags, delete the block for the same effect.",
+		"enabled": false,
 		"list": ["touches_auth", "touches_database", "touches_deploy", "security_sensitive", "docs_only"]
 	},
+	"loopGate": {
+		"$comment": "Optional mid-turn loop check (see doc/design.md). After afterRequests answers in one turn — or afterErrors failed tool results, whichever comes first — the classifier sees a short turn trace and answers one question: progressing or looping. P(looping) >= threshold escalates the turn to the strong model; anything else (including a classifier outage) keeps the sticky model. A verdict buys cooldownRequests answers before the next check. Runs only when the sticky model is not already strong/auditor/frontier. Delete the block or set enabled false for today's behavior.",
+		"enabled": true,
+		"afterRequests": 12,
+		"afterErrors": 2,
+		"threshold": 0.7,
+		"cooldownRequests": 6
+	},
+	"stickySession": {
+		"$comment": "Optional session stickiness (see doc/design.md). On a non-escalated fresh turn with a previous model in state, the same classifier pass also answers a topic-pivot question. P(new_topic) < pivotThreshold means the prompt continues the previous task, so the previous turn's model is kept (preserving its prompt cache) — unless the verdict is complex and the kept model is the workhorse. Delete the block or set enabled false for today's behavior.",
+		"enabled": true,
+		"pivotThreshold": 0.6
+	},
 	"promoteLongAt": 0,
-	"escalateAfterRequests": 10,
+	"escalateAfterRequests": 25,
 	"logFile": "~/.pi/agent/auto-router.jsonl",
 	"contextWindow": 200000,
 	"maxTokens": 65536

@@ -55,8 +55,9 @@ const scenarios = {
 	} } },
 };
 let current;
-globalThis.fetch = async () => {
+globalThis.fetch = async (_url, init) => {
 	current.calls++;
+	current.sent = init?.body ? JSON.parse(init.body) : undefined;
 	if (current.error) throw current.error;
 	return new Response(JSON.stringify(current.body), { status: 200, headers: { "Content-Type": "application/json" } });
 };
@@ -560,6 +561,182 @@ eq("the chain reaches the frontier when no free tier is left", routedTo(chainTai
 current = { calls: 0, body: complexBody };
 r = await routeVia(manualMax, [{ role: "user", content: "hard refactor" }], "low");
 eq("a complex verdict never selects the frontier", r.routed, "testprov/strong-m");
+
+// --- :high/:xhigh/:max classifier short-circuit ---
+// A selected high level is a deliberate escalation whose outcome is fixed, so
+// without tags the classifier is never asked — its verdict could not change it.
+current = { calls: 0, body: scenarios.fullThreeAnswers.body };
+r = await route([{ role: "user", content: "do this well" }], "high");
+eq("high short-circuits to the strong model", r.routed, "testprov/strong-m");
+eq("high short-circuit makes no classifier call", current.calls, 0);
+eq("high short-circuit state is the manual escalation", r.source, "state");
+current = { calls: 0, body: scenarios.fullThreeAnswers.body };
+r = await route([{ role: "user", content: "do this well" }], "xhigh");
+eq("xhigh short-circuits to the strong model", r.routed, "testprov/strong-m");
+eq("xhigh short-circuit makes no classifier call", current.calls, 0);
+eq
+// With tags enabled the same pass still runs, so guardrail tags stay logged.
+current = { calls: 0, body: taggedBody };
+r = await routeVia(tagged, [{ role: "user", content: "small fix" }], "high");
+eq("high with tags still classifies for the tags", current.calls, 1);
+eq("high with tags routes to strong", r.routed, "testprov/strong-m");
+eq("high with tags logs the tag answers", JSON.stringify(r.tags), JSON.stringify({ touches_auth: "yes", touches_database: "no", docs_only: "yes" }));
+
+// --- registry-first classifier dispatch ---
+// When the classifier is registered as a provider (extensions/classifier-provider.ts),
+// the registry answers instead of a direct fetch; a registry miss keeps fetch.
+const classifierModel = { type: "classifier", provider: "jev", id: "stub-m", api: "typesafe-system-one", baseUrl: "http://classifier.test/v1/systemone", input: ["text"], contextWindow: 32768 };
+const registryAnswers = {
+	complexity: { type: "choice", choice: "complex", probabilities: { standard: 0.1, complex: 0.9 }, confidence: 0.9 },
+	research: { type: "choice", choice: "self_contained", probabilities: { self_contained: 0.9, web_research: 0.1 }, confidence: 0.9 },
+	judgment: { type: "choice", choice: "do_work", probabilities: { do_work: 0.9, judgment: 0.1 }, confidence: 0.9 },
+};
+const registryCalls = [];
+const classifierRegistry = {
+	find: (provider, id) => ({ provider, id }),
+	findOfType: (type, provider, id) => (type === "classifier" && provider === "jev" && id === "stub-m" ? classifierModel : undefined),
+	classify: async (model, context) => {
+		registryCalls.push({ model, context });
+		return { api: "typesafe-system-one", provider: "jev", model: "stub-m", answers: registryAnswers, stopReason: "stop", timestamp: Date.now() };
+	},
+};
+current = { calls: 0, body: scenarios.fullThreeAnswers.body };
+let rr = await registered.route(request(), { modelRegistry: classifierRegistry });
+eq("registry classifier answers the fresh turn", registryCalls.length, 1);
+eq("registry verdict routes complex to strong", rr.model.provider + "/" + rr.model.id, "testprov/strong-m");
+eq("registry path makes no fetch call", current.calls, 0);
+eq("registry context carries the prompt state", registryCalls[0].context.state.prompt, "judge this");
+eq("registry context carries the classifier questions", registryCalls[0].context.questions.complexity.type, "choice");
+
+// A failed registry classify falls back to the level map, like a dead server.
+classifierRegistry.classify = async () => ({ api: "typesafe-system-one", provider: "jev", model: "stub-m", answers: {}, stopReason: "error", errorMessage: "down", timestamp: Date.now() });
+rr = await registered.route(request(), { modelRegistry: classifierRegistry });
+eq("registry classifier failure falls back to the level map", rr.model.provider + "/" + rr.model.id, "testprov/workhorse-m");
+eq("registry failure source is fallback", rr.state.source, "fallback");
+
+// A findOfType miss keeps the direct fetch path working.
+const missRegistry = { find: registry.find, findOfType: () => undefined, classify: classifierRegistry.classify };
+current = { calls: 0, body: scenarios.researchAnswer.body };
+rr = await registered.route(request(), { modelRegistry: missRegistry });
+eq("registry miss falls back to fetch", current.calls, 1);
+eq("fetch fallback routes by the body verdict", rr.model.provider + "/" + rr.model.id, "testprov/researcher-m");
+
+// --- loopGate: symptom-based mid-turn escalation ---
+const loopGateExt = await loadExtension("cfg-loop", { loopGate: { enabled: true, afterRequests: 5, afterErrors: 2, threshold: 0.7, cooldownRequests: 3 } });
+const loopBody = { answers: { progress: { type: "choice", choice: "looping", probabilities: { progressing: 0.05, looping: 0.95 }, confidence: 0.9 } } };
+const loopTurn = (answers, errors = 0) => {
+	const messages = [{ role: "user", content: "task" }];
+	for (let i = 0; i < answers; i++) messages.push({ role: "assistant", content: "a" }, { role: "toolResult", content: "r" });
+	for (let i = 0; i < errors; i++) messages.push({ role: "assistant", content: "a" }, { role: "toolResult", content: "boom", isError: true });
+	return messages;
+};
+const loopRequest = (messages, state, prevId = "workhorse-m") => ({
+	reason: "continuation", thinkingLevel: "low", messages, signal: undefined, state,
+	previous: { model: { provider: "testprov", id: prevId }, thinkingLevel: "low" },
+});
+const loopState = { pComplex: 0.1, pResearch: 0.1, pJudgment: 0.1, model: "testprov/workhorse-m", source: "classifier" };
+
+current = { calls: 0, body: loopBody };
+let lr = await loopGateExt.route(loopRequest(loopTurn(6), loopState), { modelRegistry: registry });
+eq("loopGate escalates a looping turn to strong", lr.model.provider + "/" + lr.model.id, "testprov/strong-m");
+eq("loopGate records the loop check in state", lr.state.lastLoopCheckAt, 6);
+eq("loopGate escalation logs its note", (await waitForLogNote("log-cfg-loop.jsonl", "loopGate escalated"))?.note, "loopGate escalated (pLooping=0.95)");
+eq("loopGate asks exactly one progress question", current.sent.questions.progress.type, "choice");
+
+// A progressing verdict keeps the turn sticky; the check is still recorded.
+current = { calls: 0, body: { answers: { progress: { type: "choice", choice: "progressing", probabilities: { progressing: 0.9, looping: 0.1 }, confidence: 0.9 } } } };
+lr = await loopGateExt.route(loopRequest(loopTurn(6), loopState), { modelRegistry: registry });
+eq("a progressing verdict stays sticky", lr.model.provider + "/" + lr.model.id, "testprov/workhorse-m");
+eq("a progressing check is still recorded", lr.state.lastLoopCheckAt, 6);
+
+// A classifier outage fails open to the sticky model.
+current = { calls: 0, error: new Error("connection refused") };
+lr = await loopGateExt.route(loopRequest(loopTurn(6), loopState), { modelRegistry: registry });
+eq("loopGate fails open to the sticky model", lr.model.provider + "/" + lr.model.id, "testprov/workhorse-m");
+eq("loopGate fail-open records the check", lr.state.lastLoopCheckAt, 6);
+eq("loopGate fail-open makes exactly one call", current.calls, 1);
+
+// Cooldown: a recent check is not repeated within cooldownRequests answers.
+current = { calls: 0, body: loopBody };
+lr = await loopGateExt.route(loopRequest(loopTurn(8), { ...loopState, lastLoopCheckAt: 6 }), { modelRegistry: registry });
+eq("cooldown suppresses the loop check", current.calls, 0);
+eq("cooldown keeps the turn sticky", lr.model.provider + "/" + lr.model.id, "testprov/workhorse-m");
+eq("cooldown keeps the last check position", lr.state.lastLoopCheckAt, 6);
+
+// Below both thresholds no check happens at all.
+current = { calls: 0, body: loopBody };
+lr = await loopGateExt.route(loopRequest(loopTurn(4), loopState), { modelRegistry: registry });
+eq("below afterRequests no loop check happens", current.calls, 0);
+
+// Tool errors trigger the check before the answer threshold.
+current = { calls: 0, body: loopBody };
+lr = await loopGateExt.route(loopRequest(loopTurn(1, 2), loopState), { modelRegistry: registry });
+eq("tool errors trigger an early loop check", current.calls, 1);
+eq("a looping error turn escalates", lr.model.provider + "/" + lr.model.id, "testprov/strong-m");
+
+// Turns already on strong (or auditor/frontier) never consult the gate.
+current = { calls: 0, body: loopBody };
+lr = await loopGateExt.route(loopRequest(loopTurn(6), loopState, "strong-m"), { modelRegistry: registry });
+eq("a strong-sticky turn skips the loop check", current.calls, 0);
+eq("strong-sticky stays on strong", lr.model.provider + "/" + lr.model.id, "testprov/strong-m");
+
+// Back-compat: no loopGate block keeps today's behavior on the same shape.
+current = { calls: 0, body: loopBody };
+lr = await registered.route(loopRequest(loopTurn(6), loopState), { modelRegistry: registry });
+eq("no loopGate block keeps today's behavior", lr.model.provider + "/" + lr.model.id, "testprov/workhorse-m");
+eq("no loopGate block makes no loop call", current.calls, 0);
+
+// --- stickySession: topic-pivot check on follow-up turns ---
+const stickyExt = await loadExtension("cfg-sticky", { stickySession: { enabled: true, pivotThreshold: 0.6 } });
+const pivotBody = (pComplex, pPivot) => ({ answers: {
+	complexity: { probabilities: { complex: pComplex } },
+	research: { probabilities: { web_research: 0.1 } },
+	judgment: { probabilities: { judgment: 0.1 } },
+	pivot: { probabilities: { same_task: 1 - pPivot, new_topic: pPivot } },
+} });
+const stickyTurn = [
+	{ role: "user", content: "refactor the parser" },
+	{ role: "assistant", content: "a", model: "testprov/researcher-m" },
+	{ role: "user", content: "continue the refactor" },
+];
+const stickyState = (model) => ({ pComplex: 0.1, pResearch: 0.9, pJudgment: 0.1, model, source: "classifier" });
+const stickyRequest = (messages, state, level = "low") => ({ reason: "user", thinkingLevel: level, messages, signal: undefined, state });
+
+current = { calls: 0, body: pivotBody(0.1, 0.1) };
+let sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m")), { modelRegistry: registry });
+eq("stickySession keeps the turn model on a follow-up", sr.model.provider + "/" + sr.model.id, "testprov/researcher-m");
+eq("stickySession logs the keep note", (await waitForLogNote("log-cfg-sticky.jsonl", "stickySession kept model"))?.note, "stickySession kept model (pPivot=0.1)");
+eq("stickySession asks the pivot question in the same pass", current.sent.questions.pivot !== undefined, true);
+eq("pivot state carries the previous prompt", current.sent.state.previous_prompt, "refactor the parser");
+
+// A topic pivot re-routes by the fresh verdict.
+current = { calls: 0, body: pivotBody(0.1, 0.9) };
+sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m")), { modelRegistry: registry });
+eq("a topic pivot re-routes by the fresh verdict", sr.model.provider + "/" + sr.model.id, "testprov/workhorse-m");
+
+// A complex verdict only overrides the keep when the sticky model is workhorse.
+current = { calls: 0, body: pivotBody(0.95, 0.1) };
+sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/workhorse-m")), { modelRegistry: registry });
+eq("a complex follow-up on the workhorse re-routes to strong", sr.model.provider + "/" + sr.model.id, "testprov/strong-m");
+current = { calls: 0, body: pivotBody(0.95, 0.1) };
+sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m")), { modelRegistry: registry });
+eq("a complex follow-up on the researcher keeps the cache", sr.model.provider + "/" + sr.model.id, "testprov/researcher-m");
+
+// A missing pivot answer fails open to verdict routing.
+current = { calls: 0, body: scenarios.plainAnswer.body };
+sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m")), { modelRegistry: registry });
+eq("a missing pivot answer routes by the verdict", sr.model.provider + "/" + sr.model.id, "testprov/workhorse-m");
+
+// An escalated level ignores stickySession (short-circuit, no classifier call).
+current = { calls: 0, body: pivotBody(0.1, 0.1) };
+sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m"), "high"), { modelRegistry: registry });
+eq("an escalated level ignores stickySession", sr.model.provider + "/" + sr.model.id, "testprov/strong-m");
+eq("escalated level with stickySession makes no call", current.calls, 0);
+
+// Back-compat: without the block the previous model is ignored on fresh turns.
+current = { calls: 0, body: pivotBody(0.1, 0.1) };
+let br = await registered.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m")), { modelRegistry: registry });
+eq("no stickySession block routes by the verdict alone", br.model.provider + "/" + br.model.id, "testprov/workhorse-m");
 
 clearTimeout(timeline);
 rmSync(FAKE_HOME, { recursive: true, force: true });
