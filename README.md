@@ -163,7 +163,10 @@ may fail once right after boot or idle — rerun before concluding the config is
 | `classifier.key` | `""` | Bearer token; empty sends no auth header |
 | `classifier.timeoutMs` | `30000` | per-attempt timeout; timeouts are *not* retried |
 | `classifier.retries` | `1` | retries for transient HTTP failures (2 s backoff) |
-| `escalateAfterRequests` | `10` | promote a still-running workhorse/researcher turn to the strong model after this many model replies; `0` disables; auditor exempt |
+| `classifier.provider` | `"jev"` | Pi provider id the classifier registers under ([extensions/classifier-provider.ts](extensions/classifier-provider.ts)); keep it distinct from your chat providers |
+| `classifier.enabled` | `true` | `false` unregisters the classifier provider; direct-URL dispatch still works |
+| `classifier.contextWindow` | `32768` | classifier context window, reported by the registered provider model |
+| `escalateAfterRequests` | `10` | promote a still-running workhorse/researcher turn to the strong model after this many model replies; `0` disables; auditor exempt. The `10` is the code fallback when the key is omitted — `config.example.json` sets `25` alongside `loopGate` because 35.4% of healthy turns reach 10 answers (see [Why stickySession + loopGate](#why-stickysession--loopgate)) |
 | `promoteLongAt` | `0` | promote a fresh workhorse verdict to the strong model when its pComplex ≥ this (predicted-long promotion); `0` disables — the default, because the 2026-12-14 calibration found pComplex does not predict turn length; calibrate against your own history with `scripts/session-audit.py --dump-turns` then `bench/calibrate-predicted-long.mjs` |
 | `frontier.model` | *(unset)* | optional paid tier (`provider/model-id`); omit the whole block to stay free-only |
 | `frontier.afterRequests` | `50` | marathon backstop: move a turn still running after this many answers to the frontier model, budget permitting; `0` disables |
@@ -180,10 +183,42 @@ may fail once right after boot or idle — rerun before concluding the config is
 | `riskGate.onClassifierDown` | `"allow"` | fallback when the classifier is unavailable or a gate check hits its 2 s timeout: `"allow"` or `"confirm"` |
 | `tags.enabled` | *(unset)* | optional multi-label guardrail tags, answered in the same classifier pass and logged per fresh turn (see [doc/design.md](doc/design.md)); delete the block to disable |
 | `tags.list` | *(unset)* | tag names to ask; known: `touches_auth`, `touches_database`, `touches_deploy`, `security_sensitive`, `docs_only`. Unknown names are dropped with one warning; a missing answer logs `unknown` instead of failing the turn |
-| `loopGate.enabled` | *(unset)* | optional mid-turn loop check; delete the block or set `false` to disable. After `loopGate.afterRequests` (default 12) answers in a turn — or `loopGate.afterErrors` (default 2) failed tool results, whichever first — the classifier reads a short turn trace and answers progressing-or-looping; P(looping) ≥ `loopGate.threshold` (default 0.7) moves the turn to the strong model. A verdict buys `loopGate.cooldownRequests` (default 6) answers before the next check; an outage stays sticky |
-| `stickySession.enabled` | *(unset)* | optional session stickiness; delete the block or set `false` to disable. On a fresh, non-escalated turn with a previous model in state, the same classifier pass answers a topic-pivot question; P(new_topic) < `stickySession.pivotThreshold` (default 0.6) keeps the previous turn's model (preserving its prompt cache), unless the verdict is complex and the kept model is the workhorse |
+| `loopGate.enabled` | *(unset)* | optional mid-turn loop check; delete the block or set `false` to disable (see [doc/design.md](doc/design.md) § Loop gate) |
+| `loopGate.afterRequests` | `12` | answers in one turn before a loop check can fire |
+| `loopGate.afterErrors` | `2` | failed tool results that trigger a check even before `afterRequests` is reached, whichever comes first |
+| `loopGate.threshold` | `0.7` | P(looping) at or above this escalates the turn to the strong model; anything else — a classifier outage included — stays sticky |
+| `loopGate.cooldownRequests` | `6` | answers a verdict buys before the next check, so a progressing turn is not re-asked every request |
+| `stickySession.enabled` | *(unset)* | optional session stickiness; delete the block or set `false` to disable. On a fresh, non-escalated turn with a previous model in state, the same classifier pass answers a topic-pivot question |
+| `stickySession.pivotThreshold` | `0.6` | P(new_topic) below this keeps the previous turn's model (preserving its prompt cache), unless the verdict is complex and the kept model is the workhorse |
+
+### Why stickySession + loopGate
+
+Two findings from the 2026-12-14 audit of real history on the reference machine
+(`scripts/session-audit.py`, 353 sessions / 2,136 main-session turns) set these
+defaults:
+
+1. **A raw answer count is the wrong escalation trigger.** Turns reached ≥ 10
+   answers **35.4%** of the time during perfectly healthy read-edit-test loops
+   (median 6 answers/turn; 15.0% reach ≥ 20, 3.4% ≥ 50), while actual human
+   mid-turn bail-outs were **1.2%**. Escalating at a raw 10 therefore misfires
+   on 1 in 3 normal turns, so `config.example.json` sets
+   `escalateAfterRequests: 25` and adds `loopGate`, which escalates on looping
+   symptoms (repeated tool errors, oscillating traces) instead of step count.
+   Enable both; do not lower the raw count back toward 10 unless your own audit
+   says your turns are shorter.
+2. **Switching models across follow-up turns throws away a 50k–150k-token
+   prompt cache** — a full prefill miss that costs more than any marginal
+   verdict could win back. `stickySession` keeps the previous turn's model
+   when the same classifier pass says the prompt continues the same task
+   (`pPivot < pivotThreshold`), so a session pays one cache miss per genuine
+   topic pivot instead of one per turn.
+
+Leave `tags` off (`enabled: false`, the example default) unless you mine the
+decision log for guardrail statistics: the answers ride the same classifier
+pass but no routing rule reads them.
 
 Design detail and the verification methodology: [doc/design.md](doc/design.md).
+Design review and the local-classifier playbook: [doc/classifier-review.md](doc/classifier-review.md).
 Benchmark the classifier pairing yourself with [bench/bench-router.py](bench/bench-router.py).
 
 ### Cost tier

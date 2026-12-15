@@ -6,6 +6,14 @@
 - **Mid-turn model escalation: Keep, but change the trigger.** Escalating at `escalateAfterRequests: 10` hits 35.4% of normal coding turns; escalate on **looping/error symptoms** or marathon turns (`>= 40–50`), not raw step count.
 - **Jev-like classifier on this machine: Keep and re-aim.** Register the configured `/v1/systemone` endpoint as a first-class Pi `classifier` provider (`extensions/classifier-provider.ts` -> `ctx.modelRegistry` + `codemode`), switch routing to **phase-locked + loop-detection**, and use `models.classify()` for zero-context batch triage.
 
+Status: all three verdicts are implemented on `feat/local-classifier-suite` —
+the provider, `stickySession` phase-locking, the `loopGate` symptom check, the
+`:high`/`:xhigh` short-circuit, `escalateAfterRequests: 25` in
+`config.example.json`, `scripts/codemode-triage.mjs`, and
+`scripts/review-gate.mjs`. See
+[Implemented Architecture](#implemented-architecture-on-featlocal-classifier-suite)
+below.
+
 ---
 
 ## Part 1: Does Current Classification & Escalation Make Sense?
@@ -41,55 +49,90 @@ Pi treats decision models (`type: "classifier"`, System One protocol) as a separ
    - It stays on that planning model through exploration and the **first successful `edit` or `write`**.
    - It then flips **once** (`planning → implementation`) to a fast model for the rest of the session—explicitly bounding the session to **one prompt-cache miss**.
 
-### Why Pi cannot see your local classifier yet
+### Why Pi could not see your local classifier before this branch
 
-Running `models.getAvailableOfType("classifier")` in `codemode` on this machine currently returns `[]`. `pi-auto-router` calls `http://127.0.0.1:8000/v1/systemone` via a private `fetch()` instead of registering `oMLX` with Pi's `modelRegistry` (`pi.registerProvider()` with `type: "classifier"`), or serving the GGUF via `llama.cpp >= 0.6.0` (`/login llama.cpp`, which auto-registers decision models under `/v1/systemone`).
+Before `feat/local-classifier-suite`, running `models.getAvailableOfType("classifier")`
+in `codemode` on this machine returned `[]`: `pi-auto-router` called
+`http://127.0.0.1:8000/v1/systemone` through a private `fetch()` instead of
+registering the server with Pi's `modelRegistry`. `extensions/classifier-provider.ts`
+closes that gap: it registers the configured Jev-like `/v1/systemone` endpoint
+(oMLX, `llama.cpp >= 0.6.0`, vLLM, or a remote gateway) as a first-class Pi
+`classifier` provider (`classifier.provider`, default `"jev"`;
+`classifier.enabled: false` unregisters it), so `ctx.modelRegistry.classify()`
+in extensions and `models.classify()` / `models.getAvailableOfType("classifier")`
+in `codemode` all see it.
 
 ---
 
 ## Part 3: Five Good Ways to Use the Local Classifier on This Machine
 
-### 1. Register a backend-agnostic Pi `classifier` provider (~45 minutes)
+### 1. Register a backend-agnostic Pi `classifier` provider — **implemented** (`extensions/classifier-provider.ts`)
 
-Expose your configured `/v1/systemone` Jev-like model (`oMLX`, `llama.cpp`, or remote System One server) through `pi.registerProvider()` (`extensions/classifier-provider.ts`, default provider `"jev"`) so both `ctx.modelRegistry.classify()` (in extensions) and `models.getAvailableOfType("classifier")` / `models.classify()` (in `codemode`) work everywhere in Pi.
+The configured `/v1/systemone` Jev-like model (`oMLX`, `llama.cpp`, or remote
+System One server) is registered through `pi.registerProvider()` under
+`classifier.provider` (default `"jev"`) so both `ctx.modelRegistry.classify()`
+(in extensions) and `models.getAvailableOfType("classifier")` /
+`models.classify()` (in `codemode`) work everywhere in Pi.
 
-- **Payoff:** Deletes custom HTTP/retry plumbing from `auto-router.ts` and unlocks local $0 classification for every skill, MCP workflow, and `codemode` script on this machine.
+- **Payoff:** custom HTTP/retry plumbing in `auto-router.ts` is now the fallback
+  (dispatch is registry-first) and local $0 classification works for every
+  skill, MCP workflow, and `codemode` script on this machine.
 
-### 2. Upgrade `auto-router.ts` to phase-locked routing + symptom-based loop escalation (~1.5 hours)
+### 2. Upgrade `auto-router.ts` to phase-locked routing + symptom-based loop escalation — **implemented** (`stickySession` + `loopGate` + the `:high` short-circuit)
 
-Combine Pi's `jev-router.ts` pattern with an OpenJev stuckness check:
+Pi's `jev-router.ts` pattern plus the OpenJev stuckness check, as shipped:
 
-1. **Skip `classifyTurn()` when `:high` or `:max` is selected** (fixes the 74% wasted calls immediately).
-2. **Classify once at session start** (or only on `:low`/`:medium`) and keep that model sticky across turns to preserve the prompt cache.
-3. **Classify mid-turn *struggle*, not raw turn count:** When a turn passes `>= 12` answers **or** `>= 2` `isError` tool results, send the last 3 tool calls + outcomes (~2 KB) to OpenJev:
-   - `progressing`: reading new files, fixing distinct test failures, advancing steps
-   - `looping`: repeating edits, re-running failing commands without new information, oscillating
-   - Escalate to `strong` / `frontier` only when `P(looping) >= 0.7` (plus keep `afterRequests: 50` as hard ceiling).
-4. **Topic-pivot check on new user turns:** One `bool` question comparing `{ priorGoal, newPrompt }` (`same_task` vs `new_architecture_problem`) so a cheap implementation model hands back to `strong` only when you genuinely pivot tasks.
+1. **Skip `classifyTurn()` when `:high`, `:xhigh`, or `:max` is selected and no
+   `tags` block is on** (fixes the 74% wasted calls immediately).
+2. **Keep the model sticky across turns** (`stickySession`): on a fresh,
+   non-escalated turn the same classifier pass answers one `pivot` question
+   (`same_task` vs `new_topic`), and `P(new_topic) < pivotThreshold` keeps the
+   previous turn's model to preserve the prompt cache.
+3. **Classify mid-turn *struggle*, not raw turn count:** after
+   `loopGate.afterRequests` answers (default 12) **or** `loopGate.afterErrors`
+   failed tool results (default 2), the classifier sees a short turn trace and
+   answers `progressing` vs `looping`; `P(looping) >= loopGate.threshold`
+   escalates to `strong`, with `frontier.afterRequests: 50` kept as the hard
+   ceiling and `escalateAfterRequests` raised to 25 in `config.example.json`.
+4. **Topic-pivot check on new user turns:** the `stickySession` pivot question
+   above; the raw-count default stays only as the code fallback.
 
-### 3. Noise-gate `codemode` batch triage for Prow, GitHub PRs, and Web Search (~1 hour)
+### 3. Noise-gate `codemode` batch triage for Prow, GitHub PRs, and Web Search — **implemented** (`scripts/codemode-triage.mjs`)
 
-Once the classifier provider is registered in `models`, `codemode` scripts can fan out `models.classify()` over noisy operational data before returning text to the main session:
+With the classifier provider registered in `models`, `codemode` scripts fan out `models.classify()` over noisy operational data before returning text to the main session:
 
 - **Prow / CI triage:** Classify 20 failed build log tails into `infra_flake`, `compile_test_bug`, or `timeout` with confidence scores before reading full logs.
 - **PR comment triage (`address-review-pr`):** Score 30 review comments on `actionable_code_change` (`bool`) + `severity` (`score`), returning only real items into context.
 - **Web search / must-gather:** Filter 20 fetched passages by `answers_claim` (`bool`) before summarizing.
 
-### 4. Review-loop convergence gate for `pi-subagents` (~1 hour)
+### 4. Review-loop convergence gate for `pi-subagents` — **implemented** (`scripts/review-gate.mjs`)
 
-Your session history has 130 `reviewer` subagent runs. Instead of parsing prose critiques with regexes or burning another chat turn to decide whether to re-run a worker, pass `{ diffSummary, reviewOutput }` to OpenJev (`ctx.modelRegistry.classify()` or `scripts/judge.py`):
+Your session history has 130 `reviewer` subagent runs. Instead of parsing prose critiques with regexes or burning another chat turn to decide whether to re-run a worker, `scripts/review-gate.mjs review` passes `{ diffSummary, reviewOutput }` to the classifier (`ctx.modelRegistry.classify()` or direct URL):
 
 - `verdict`: `ship` / `minor_nits_only` / `blocking_defect`
 - Gate automated fix loops on `P(blocking_defect) >= 0.6`.
 
-### 5. Pairwise best-of-N candidate selection (`scripts/judge.py`, already built — ~30 minutes to wire into `codemode`)
+### 5. Pairwise best-of-N candidate selection (`scripts/judge.py`, already built — wired into `scripts/review-gate.mjs judge`)
 
-`scripts/judge.py` already runs position-debiased (`A,B` + `B,A`) pairwise evaluation in two forward passes with zero generated tokens. Exposing that helper over `models.classify()` lets council/subagent workflows pick between two competing patches or plans locally without paying a frontier judge model.
+`scripts/judge.py` runs position-debiased (`A,B` + `B,A`) pairwise evaluation in two forward passes with zero generated tokens; `scripts/review-gate.mjs judge` is the dependency-free JS port for pi-subagents review flows, so council/subagent workflows pick between two competing patches or plans locally without paying a frontier judge model.
 
 ---
 
-## Recommended Implementation Order
+## Implemented Architecture on feat/local-classifier-suite
 
-1. **Quick cleanup (~15 min):** Short-circuit `classifyTurn()` when `escalated` is true in `extensions/auto-router.ts`, remove `tags` and `risk-gate.ts`, and raise raw `escalateAfterRequests` until loop-classification replaces it.
-2. **Provider promotion (~45 min):** Add `extensions/classifier-provider.ts` calling `pi.registerProvider(providerId, ...)` so `models.getAvailableOfType("classifier")` returns any configured Jev-like `/v1/systemone` model in `codemode` and extensions.
-3. **Symptom-based escalation (~1 hr):** Replace blind 10-step escalation with the OpenJev `progressing` vs. `looping` classifier triggered on tool errors or long turns.
+1. **Quick cleanup:** done. `classifyTurn()` short-circuits when `escalated` is
+   true and no `tags` block is on; `tags` ships `enabled: false` in
+   `config.example.json` (logging-only, no routing rule reads it);
+   `risk-gate.ts` stays an opt-in sibling extension. Raw `escalateAfterRequests`
+   is raised to 25 in `config.example.json` with `loopGate` in front of it.
+2. **Provider promotion:** done. `extensions/classifier-provider.ts` calls
+   `pi.registerProvider()` so `models.getAvailableOfType("classifier")` returns
+   any configured Jev-like `/v1/systemone` model in `codemode` and extensions
+   (`classifier.provider`, default `"jev"`; `classifier.enabled: false`
+   unregisters it).
+3. **Symptom-based escalation:** done. `loopGate` replaces blind 10-step
+   escalation as the primary trigger — the OpenJev `progressing` vs `looping`
+   question fires on tool errors or long turns — backed by `stickySession`
+   phase-locking, the `:high`/`:xhigh` short-circuit, and the 8-suite unit
+   gate (`bench/test-*.mjs`, 372 assertions) plus the Pi 1.10.0 `--strict`
+   typecheck.

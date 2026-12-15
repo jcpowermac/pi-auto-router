@@ -32,8 +32,13 @@ block is configured — Ctrl+P remains a deliberate escalation, and it suppresse
 the judgment and research routes too. The outcome is fixed, so the classifier
 is not even asked: without a `tags` block the escalated fresh turn short-circuits
 straight to the strong model with no classification call (a `manual high
-escalation` log note); with tags on, the same pass still runs so the configured
-guardrail tags are logged. Precedence among classifier
+escalation` log note); with tags on, the same pass still runs so the
+guardrail tags are logged. That short-circuit is empirical: live inspection of
+`~/.pi/agent/auto-router.jsonl` on the reference machine (2026-12-14) found 53 of
+72 classifier calls (74%) running at `thinkingLevel: high` (`escalated: true`) —
+the router still paid local prefill latency (0.5–3 s warm, 10–25 s cold) for a
+`strong` route the selected level had already fixed. With `tags` off, those
+calls do not happen. Precedence among classifier
 verdicts: complex > judgment > research > workhorse. A judgment request that is
 also complex goes to the strong model; judgment beats research so audit requests
 do not land on the research model. The judgment question is sent only when
@@ -73,13 +78,18 @@ answers:
 
 ```mermaid
 flowchart LR
-    W["workhorse or researcher turn"] -->|"10 answers: escalateAfterRequests"| S["strong"]
-    W -->|"50 answers: frontier.afterRequests"| G{"monthly frontier budget left?"}
-    S -->|"50 answers: frontier.afterRequests"| G
-    G -->|"yes"| F["frontier: paid seat"]
-    G -->|"no: log the cap once per turn"| S
+    W["workhorse or researcher turn"] -->|"answers >= escalateAfterRequests (25 in config.example.json; 10 code fallback)"| S["strong"]
+    W -->|"loopGate: afterRequests answers or afterErrors failed tools, then P(looping) >= threshold"| G["strong (loopGate escalated)"]
+    W -->|"50 answers: frontier.afterRequests"| B{"monthly frontier budget left?"}
+    S -->|"50 answers: frontier.afterRequests"| B
+    B -->|"yes"| F["frontier: paid seat"]
+    B -->|"no: log the cap once per turn"| S
     M["human selects level max"] --> F
 ```
+
+The `loopGate` rung sits between the raw count and the frontier backstop; it
+fires on symptoms (see [Loop gate](#loop-gate-loopgate)) and any verdict but
+`looping` leaves the turn sticky.
 
 ### Loop gate (`loopGate`)
 
@@ -100,6 +110,18 @@ down classifier cannot stall a continuation loop. Every check records
 re-asked on every request. Turns already on the strong, auditor, or frontier
 model never consult the gate, and the deterministic rungs always run first.
 
+Both the gate and the higher raw ceiling come from the 2026-12-14 audit of this
+machine's real history: `scripts/session-audit.py` over 353 sessions / 2,136
+main-session turns found a median of 6 answers per turn, with **35.4% (756
+turns)** reaching `>= 10` answers during healthy read-edit-test loops, 15.0%
+reaching `>= 20`, and 3.4% reaching `>= 50` — while actual human mid-turn
+bail-outs were **1.2% (26 turns)**. A raw 10-answer escalation therefore
+misfires on 1 in 3 normal turns; the calibrated answer is to gate the raw rung
+higher (`escalateAfterRequests: 25` in `config.example.json`, 10 code fallback
+when omitted) and let this symptom check — with `frontier.afterRequests: 50`
+behind it — carry the escalation decision, so healthy marathon turns stay
+cheap and only genuinely stuck ones pay a model switch.
+
 ### Session stickiness (`stickySession`)
 
 The optional `stickySession` block (absent or `enabled: false` = today's
@@ -115,6 +137,16 @@ kept model is the workhorse. A pivot at or above the threshold — or a missing
 pivot answer — routes by the fresh verdict alone. Session struggle memory can
 still promote a kept model to the strong model, and `promoteLongAt` never
 fires on a kept model.
+
+The 2026-12-14 audit is why this exists: coding sessions on this machine
+accumulate 50k–150k tokens of system prompts, skills, and file reads, so
+switching models across follow-up turns discards a prompt cache that whole
+prefill built — a per-turn cache miss that costs more than any marginal verdict
+could win back. The 212 subagent runs in that audit already pin roles to fixed
+models with isolated contexts; `stickySession` gives the main session the same
+phase-locking at near-zero cost (`pPivot < pivotThreshold` keeps one model per
+task, so a session pays one prompt-cache miss per genuine topic pivot instead
+of one per turn).
 
 ### Fresh-turn promotion (`promoteLongAt`)
 
@@ -232,18 +264,27 @@ flowchart TD
     D -->|"frontier threshold met, budget spent: cap note once per turn, then the strong rung"| ST
     D -->|"frontier threshold met, budget spent, no strong rung: cap note once per turn"| STICKY
     D -->|"answers >= escalateAfterRequests"| ST["strong"]
-    D -->|"no rung fires, or the sticky model is the auditor"| STICKY["sticky: the model already answering"]
+    D -->|"no rung fires, or the sticky model is the auditor"| LG{"loopGate enabled, answers >= afterRequests or tool errors >= afterErrors, cooldown elapsed?"}
+    LG -->|"P(looping) >= threshold"| ST
+    LG -->|"no check, progressing, or outage: record lastLoopCheckAt"| STICKY["sticky: the model already answering"]
     C -->|no| E{"steering and state.model set?"}
     E -->|yes| REUSE["reuse the turn's stored model, no classification"]
     E -->|no| F{"frontier configured and level == max?"}
     F -->|yes| FR
-    F -->|no| G["classifyTurn"]
+    F -->|no| SC{"level high/max/xhigh and no tags block?"}
+    SC -->|"yes: short-circuit to strong, classifier not asked"| ST
+    SC -->|no| G["classifyTurn"]
     G --> H{"verdict?"}
     H -->|"null: unreachable, timed out, aborted"| LVL["BY_LEVEL: low/medium to workhorse, high/max/xhigh to strong"]
     H -->|"probabilities"| P["complex to strong; judgment to auditor when configured; research to researcher; else workhorse; a selected high/max/xhigh routes to strong and suppresses judgment and research"]
-    P --> S{"struggleRepeats names this same workhorse or researcher model?"}
+    P --> SS{"stickySession on, state.model set, pPivot < pivotThreshold, and not complex-on-workhorse?"}
+    SS -->|"yes: keep the previous turn's model (prompt cache)"| KEEP["the kept model"]
+    SS -->|no| PL{"promoteLongAt > 0 and a workhorse verdict in [promoteLongAt, threshold)?"}
+    PL -->|yes| ST
+    PL -->|no| S{"struggleRepeats names this same workhorse or researcher model?"}
+    KEEP --> S
     S -->|yes| ST
-    S -->|no| KEEP["the verdict's model"]
+    S -->|no| VERD["the verdict's model"]
     WH --> R["routeTo"]
     FR --> R
     ST --> R
@@ -251,6 +292,7 @@ flowchart TD
     REUSE --> R
     LVL --> R
     KEEP --> R
+    VERD --> R
     R --> CAT{"model in the catalog?"}
     CAT -->|yes| SEND["send with the routed thinking level"]
     CAT -->|no| DEG["degrade chain: workhorse, strong, researcher, auditor, frontier"]
@@ -263,11 +305,14 @@ flowchart TD
 
 `route()` returns `{model, thinkingLevel, state}`. The state is
 `{pComplex, pResearch, pJudgment, model, source}` for the current turn — plus
-an optional `tags` map of guardrail tag answers when the `tags` config block
-is enabled. Pi stores any returned
-object as new state before the request is sent, so each branch must return the
-existing state (`state ?? request.state` in `routeTo`) unless it deliberately
-replaces it. State follows the session branch and survives compaction.
+optional keys as the features need them: a `tags` map of guardrail tag answers
+when the `tags` config block is enabled, `lastLoopCheckAt` (the answer count at
+the last loop-gate check, so the cooldown survives continuations), and
+`frontierCapNoted` (set once a capped marathon logs its budget note). Pi stores
+any returned object as new state before the request is sent, so each branch
+must return the existing state (`state ?? request.state` in `routeTo`) unless
+it deliberately replaces it. State follows the session branch and survives
+compaction.
 
 Steering detection (`isSteering`): scanning backwards, skip the newest user
 message; if another user message or a tool result appears before any assistant
@@ -281,8 +326,9 @@ completed turn as steering; the unit tests caught it before release.
 
 `route()` writes a new state only on a fresh user message. Every other branch
 returns the state it was given (`state ?? request.state` in `routeTo`), and the
-escalation rung replaces just `state.model`, so a steering message after the
-switch keeps the turn on the escalated model instead of reclassifying it.
+escalation rung and the loop-gate check replace only what they changed
+(`state.model`, `lastLoopCheckAt`), so a steering message after the switch
+keeps the turn on the escalated model instead of reclassifying it.
 
 ```mermaid
 stateDiagram-v2
@@ -290,15 +336,20 @@ stateDiagram-v2
     NoState: request.state is undefined
     Fresh: state.model is this turn's decision
     Sticky: continuation or retry, state returned unchanged
-    Escalated: state.model replaced by the escalation rung
+    Checked: sticky turn passing a loopGate check (lastLoopCheckAt recorded)
+    Escalated: state.model replaced by a rung or the loopGate
     NoState --> Fresh: first user message writes the state
     Fresh --> Sticky: continuation or retry
     Sticky --> Sticky: continuation or retry
-    Sticky --> Escalated: answers reach a rung threshold
+    Sticky --> Checked: answers or tool errors reach the loopGate threshold, verdict progressing
+    Checked --> Checked: next check only after cooldownRequests answers
+    Sticky --> Escalated: answers reach a deterministic rung threshold
+    Checked --> Escalated: P(looping) >= loopGate.threshold
     Escalated --> Escalated: continuation, retry or steering keep the escalated model
     Fresh --> Fresh: steering reuses state.model and the next user message replaces the state
     Escalated --> Fresh: next user message replaces the state
     note right of NoState: a direct request reads the workhorse and returns the state untouched
+    note right of Fresh: stickySession: a same-task follow-up (pPivot < pivotThreshold) keeps the previous turn's model in the new state; a fresh high/max/xhigh turn without tags short-circuits with no classifier call
 ```
 
 ## Classifier protocol
@@ -330,7 +381,10 @@ zero retries, and can never fail, delay, or reroute a turn. Tag values land
 in `RouterState.tags` and on the fresh-turn log line only when tags are
 enabled and a verdict exists — the key is omitted otherwise, so existing log
 parsers (`frontier-spend.py` and friends) are unaffected. Tags are logging-
-only for now; no routing decision reads them.
+only for now; no routing decision reads them. That honesty is why
+`config.example.json` ships `tags.enabled: false`: the answers ride along for
+a few hundred prompt tokens and feed nothing. Turn them on only when you
+actively mine the log for guardrail statistics.
 
 Appending the five tag questions does not move the routing answers: measured
 2026-12-14 on the reference machine with
@@ -405,6 +459,14 @@ turn end to end. `bench/test-riskGate.mjs` pins the config gating, the
 deny-wins-over-allow rule, the three decisions, both outage fallbacks, and the
 log shape.
 
+When to prefer something else: a deterministic shell rule — a `denyTools`
+list, a command allowlist, a sandbox policy — answers in <1 ms, cannot be
+prompt-injected, and never waits for the 9B to warm up; subagent role pinning
+(`settings.example.json`) already isolates privileged work behind fixed models
+with their own contexts (212 subagent runs on this machine, none through the
+router). LLM tool-call gating earns its confirm-prompt latency only for tool
+arguments no rule can enumerate — prefer rules and pinning first.
+
 ## Verification methodology (applied on the reference machine, 2026-12-11)
 
 1. **Unit**: `node bench/test-isSteering.mjs` — 7/7 message shapes green.
@@ -477,6 +539,21 @@ so the review seats stay pinned.
 
 Docs are gated too: `npm run check:doc` byte-matches the embedded extension
 block, and the leak scan over the tree returns nothing.
+
+### Classifier-suite verification (2026-12-14)
+
+The local-classifier suite on `feat/local-classifier-suite` is held to the
+same gates: `npm test` runs the eight `bench/test-*.mjs` suites (steering,
+classifyTurn, predictedLongModel, decide, riskGate, classifierProvider,
+codemodeTriage, reviewGate) at 372 assertions, all green; `npm run typecheck`
+is `--strict` clean against the Pi 1.10.0 types (`scripts/check-types.mjs`,
+whose release-picker needed a numeric semver sort to prefer 1.10.0 over 1.9.x
+in the same pass); and `npm run check:doc` still byte-matches. The new pieces
+all carry tests: `extensions/classifier-provider.ts` (registering the
+configured `/v1/systemone` server as a first-class Pi `classifier` provider,
+`classifier.provider` default `"jev"`), `scripts/codemode-triage.mjs` (prow /
+review-comment / passage batch triage), and `scripts/review-gate.mjs` (the
+review-loop gate and the position-debiased pairwise judge).
 
 ## Classifier benchmark (reference run)
 
