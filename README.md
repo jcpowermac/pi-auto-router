@@ -23,8 +23,7 @@ its guardrail labels logged; on a router with a `frontier` block, `max` lands on
 the frontier seat instead; see [Cost tier](#cost-tier)). `high` is not a bypass:
 it runs the classifier and lands on the strong model only as the default, so a
 demanding, audit, or research verdict still wins. The cost is classifier latency
-on every `:high` turn (0.5–3 s warm), accepted on 2026-12-15 after the
-2026-12-14 audit found 74% of classifier calls were `:high` escalations.
+on every `:high` turn (0.5–3 s warm).
 
 Everything else is reliability plumbing so a classifier problem never breaks a turn:
 
@@ -174,7 +173,7 @@ may fail once right after boot or idle — rerun before concluding the config is
 | `classifier.contextWindow` | `32768` | classifier context window, reported by the registered provider model |
 | `classifier.logCalls` | `true` | log one metadata-only `event: "classify"` line per classifier call (`provider`, `model`, `questionCount`, `stopReason`, `latencyMs`) to `logFile`; `false` stops it |
 | `escalateAfterRequests` | `10` | promote a still-running workhorse/researcher turn to the strong model after this many model replies; `0` disables; auditor exempt. The `10` is the code fallback when the key is omitted — `config.example.json` sets `25` alongside `loopGate` because 35.4% of healthy turns reach 10 answers (see [Why stickySession + loopGate](#why-stickysession--loopgate)) |
-| `promoteLongAt` | `0` | promote a fresh workhorse verdict to the strong model when its pComplex ≥ this (predicted-long promotion); `0` disables — the default, because the 2026-12-14 calibration found pComplex does not predict turn length; calibrate against your own history with `scripts/session-audit.py --dump-turns` then `bench/calibrate-predicted-long.mjs` |
+| `promoteLongAt` | `0` | promote a fresh workhorse verdict to the strong model when its pComplex ≥ this (predicted-long promotion); `0` disables — the default: pComplex does not predict turn length; calibrate against your own history with `scripts/session-audit.py --dump-turns` then `bench/calibrate-predicted-long.mjs` if you want it on |
 | `frontier.model` | *(unset)* | optional paid tier (`provider/model-id`); omit the whole block to stay free-only |
 | `frontier.afterRequests` | `50` | marathon backstop: move a turn still running after this many answers to the frontier model, budget permitting; `0` disables |
 | `frontier.budgetUsd` | `300` | monthly frontier budget |
@@ -201,19 +200,15 @@ may fail once right after boot or idle — rerun before concluding the config is
 
 ### Why stickySession + loopGate
 
-Two findings from the 2026-12-14 audit of real history on the reference machine
-(`scripts/session-audit.py`, 353 sessions / 2,136 main-session turns) set these
-defaults:
+Two findings from session history set these defaults:
 
-1. **A raw answer count is the wrong escalation trigger.** Turns reached ≥ 10
-   answers **35.4%** of the time during perfectly healthy read-edit-test loops
-   (median 6 answers/turn; 15.0% reach ≥ 20, 3.4% ≥ 50), while actual human
-   mid-turn bail-outs were **1.2%**. Escalating at a raw 10 therefore misfires
-   on 1 in 3 normal turns, so `config.example.json` sets
-   `escalateAfterRequests: 25` and adds `loopGate`, which escalates on looping
-   symptoms (repeated tool errors, oscillating traces) instead of step count.
-   Enable both; do not lower the raw count back toward 10 unless your own audit
-   says your turns are shorter.
+1. **A raw answer count is the wrong escalation trigger.** A large share of
+   turns reach ≥ 10 answers during perfectly healthy read-edit-test loops, so
+   escalating at a low raw count misfires on ordinary turns. `config.example.json`
+   sets `escalateAfterRequests: 25` and adds `loopGate`, which escalates on
+   looping symptoms (repeated tool errors, oscillating traces) instead of step
+   count. Enable both; lower the raw count only if your own audit says your
+   turns are shorter.
 2. **Switching models across follow-up turns throws away a 50k–150k-token
    prompt cache** — a full prefill miss that costs more than any marginal
    verdict could win back. `stickySession` keeps the previous turn's model

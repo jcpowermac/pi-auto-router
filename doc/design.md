@@ -40,24 +40,9 @@ reaches the strong model only through the default branch: a `complex` verdict, a
 judgment verdict with `models.auditor` set, or a research verdict still wins, so
 `high` no longer suppresses the other routes. The tradeoff is that `:high` turns
 pay classifier latency again (0.5–3 s warm, 10–25 s cold) and classifier call
-volume rises now that only `max`/`xhigh` short-circuit — accepted by user
-decision on 2026-12-15.
+volume rises now that only `max`/`xhigh` short-circuit.
 
-The short-circuit is empirical, and the numbers below are the record that
-motivated it:
-
-> **Addendum 2026-12-15.** From the first commit (2026-12-11) until 2026-12-15
-the short-circuit also covered `high`. It was narrowed to `max`/`xhigh` on
-2026-12-15 because a `:high` turn loses the audit and research routes with no
-verdict ever being asked. The audit below is kept as history, not as a
-description of the current rule.
-
-Live inspection of
-`~/.pi/agent/auto-router.jsonl` on the reference machine (2026-12-14) found 53 of
-72 classifier calls (74%) running at `thinkingLevel: high` (`escalated: true`) —
-the router still paid local prefill latency (0.5–3 s warm, 10–25 s cold) for a
-`strong` route the selected level had already fixed. With `tags` off, those
-calls do not happen. Precedence among classifier
+Precedence among classifier
 verdicts: complex > judgment > research > workhorse. A judgment request that is
 also complex goes to the strong model; judgment beats research so audit requests
 do not land on the research model. The judgment question is sent only when
@@ -92,7 +77,7 @@ With a frontier block configured the counter drives a second, budget-gated rung,
 so the escalation cascade is three tiers deep. Rungs are evaluated
 frontier-first, each against its own threshold, and a rung whose target is
 already the sticky model is skipped — which is what keeps the
-post-2026-12-18 shape (`workhorse` == `strong`) from hopping to itself at 10
+`workhorse` == `strong` shape from hopping to itself at 10
 answers:
 
 ```mermaid
@@ -136,17 +121,12 @@ when the same tool fails the exact same call — same name, same arguments,
 compared via a key-sorted `stableStringify` — `identicalErrorLimit` times in a
 row. See [Evaluable telemetry](#evaluable-telemetry-the-decision-log).
 
-Both the gate and the higher raw ceiling come from the 2026-12-14 audit of this
-machine's real history: `scripts/session-audit.py` over 353 sessions / 2,136
-main-session turns found a median of 6 answers per turn, with **35.4% (756
-turns)** reaching `>= 10` answers during healthy read-edit-test loops, 15.0%
-reaching `>= 20`, and 3.4% reaching `>= 50` — while actual human mid-turn
-bail-outs were **1.2% (26 turns)**. A raw 10-answer escalation therefore
-misfires on 1 in 3 normal turns; the calibrated answer is to gate the raw rung
-higher (`escalateAfterRequests: 25` in `config.example.json`, 10 code fallback
-when omitted) and let this symptom check — with `frontier.afterRequests: 50`
-behind it — carry the escalation decision, so healthy marathon turns stay
-cheap and only genuinely stuck ones pay a model switch.
+A raw answer count is the wrong primary escalation trigger — many healthy
+read-edit-test turns reach ten or more answers — so `config.example.json` sets
+`escalateAfterRequests: 25` (10 code fallback when omitted) and lets this
+symptom check — with `frontier.afterRequests: 50` behind it — carry the
+escalation decision, so healthy marathon turns stay cheap and only genuinely
+stuck ones pay a model switch.
 
 ### Session stickiness (`stickySession`)
 
@@ -164,39 +144,27 @@ pivot answer — routes by the fresh verdict alone. Session struggle memory can
 still promote a kept model to the strong model, and `promoteLongAt` never
 fires on a kept model.
 
-The 2026-12-14 audit is why this exists: coding sessions on this machine
-accumulate 50k–150k tokens of system prompts, skills, and file reads, so
-switching models across follow-up turns discards a prompt cache that whole
-prefill built — a per-turn cache miss that costs more than any marginal verdict
-could win back. The 212 subagent runs in that audit already pin roles to fixed
-models with isolated contexts; `stickySession` gives the main session the same
-phase-locking at near-zero cost (`pPivot < pivotThreshold` keeps one model per
-task, so a session pays one prompt-cache miss per genuine topic pivot instead
-of one per turn).
+Long sessions accumulate large prompts, so switching models across follow-up
+turns discards the prompt cache the prefill built — a per-turn cache miss that
+costs more than any marginal verdict could win back. `stickySession` phase-locks
+one model per task (`pPivot < pivotThreshold`), so a session pays one
+prompt-cache miss per genuine topic pivot instead of one per turn.
 
 ### Fresh-turn promotion (`promoteLongAt`)
 
 `promoteLongAt` (default `0`, disabled) adds one more route: a fresh workhorse
 verdict whose pComplex falls in `[promoteLongAt, threshold)` starts the turn on
 the strong model, paying one early switch instead of the mid-turn
-`escalateAfterRequests` cache miss. It ships dormant because the 2026-12-14
-calibration against session history (two 800-turn runs through
-`scripts/session-audit.py --dump-turns` and
-`bench/calibrate-predicted-long.mjs`) found pComplex uncorrelated with turn
-length: the best candidate (`0.05`) recalled only 40.7% of ≥10-answer turns
-while promoting 39.1% of all turns — double the <20% promotion cap — and
-promoted turns were actually long just 36–45% of the time against a 35% base
-rate. No threshold satisfies both targets, so the default stays `0`; recalibrate
-with the same two scripts if a future classifier model changes the picture.
+`escalateAfterRequests` cache miss. pComplex does not predict turn length, so
+it ships dormant; recalibrate with `scripts/session-audit.py --dump-turns` and
+`bench/calibrate-predicted-long.mjs` if a future classifier changes the
+picture.
 
 ### Session struggle memory
 
 The per-turn counter cannot see a session that keeps failing one turn at a time:
-each user correction resets it, so five long turns in a row look like five
-ordinary ones. The history that produced this rule is a real debugging session in
-a release-engineering repo on 2026-12-09: five consecutive turns of 35, 18, 18,
-22 and 13 answers on one model, and the work finished in a single 15-answer turn
-once the human switched models by hand.
+each user correction resets it, so repeated long turns in a row look like
+ordinary ones.
 
 `struggleRepeats(messages, escalateAfterRequests)` scans the *completed* turns of
 the session — everything between user messages, never the trailing new prompt —
@@ -210,13 +178,10 @@ or researcher model again, the turn starts on the strong model instead and logs
 from `messages` on every request, so it needs no counter, no storage and no
 clock, and it survives restarts and compaction.
 
-Two limits are deliberate. The promotion never selects the frontier — rule 2's
-backstop and rule 4's manual `max` are the only frontier paths — and when the
-struggled model *is* `strong` (the post-2026-12-18 shape), the promotion is a
-deliberate no-op rather than a same-model cache miss; such sessions rely on the
-frontier backstop or a manual `max`. Both limits are pinned by unit test, and
-`scripts/session-audit.py` reproduces the history analysis that set the
-thresholds (turn lengths, bail-outs, struggle sessions, subagent run lengths).
+Two limits are deliberate. The promotion never selects the frontier — the
+`frontier.afterRequests` backstop and the manual `max` are the only frontier
+paths — and when the struggled model *is* `strong`, the promotion is a
+deliberate no-op rather than a same-model cache miss.
 
 ## Cost tier
 
@@ -348,8 +313,7 @@ message; if another user message or a tool result appears before any assistant
 reply, the previous turn never finished (or a tool loop is underway) — this is
 steering. Seven message-shape cases are unit-tested in
 `bench/test-isSteering.mjs`, which extracts the function from the deployed file so
-the test cannot drift. The first implementation misdetected a fresh message after a
-completed turn as steering; the unit tests caught it before release.
+the test cannot drift.
 
 ### State lifecycle
 
@@ -421,18 +385,13 @@ only for now; no routing decision reads them. That honesty is why
 a few hundred prompt tokens and feed nothing. Turn them on only when you
 actively mine the log for guardrail statistics.
 
-Appending the five tag questions does not move the routing answers: measured
-2026-12-14 on the reference machine with
-`python3 bench/bench-router.py --tags` (OpenJev-Flash-9B-MLX-4bit, 10 prompts
-× 3 repetitions), pComplex was identical with and without the tags — mean
-|ΔP(complex)| 0.000 against the 0.069 big-vs-small reference spread, and 0/10
-routing decisions changed at 0.5. The oMLX systemone endpoint scores each
-question independently of the rest of the batch, so tags cost prompt tokens and
-nothing else. Re-run that bench if the classifier server or model changes (on
-2026-12-14 the 27B no longer fit the machine's memory ceiling, so the run
-collapsed the pair onto the 9B rather than reporting big-vs-small).
+Appending the five tag questions does not move the routing answers: the
+endpoint scores each question independently of the rest of the batch, so tags
+cost a few hundred prompt tokens and nothing else. Re-run
+`python3 bench/bench-router.py --tags` if the classifier server or model
+changes.
 
-Failure semantics, verified on the reference machine:
+Failure semantics:
 
 - connection error, abort, or `timeoutMs` timeout: **no retry**, immediate
   fallback (do not hammer a stuck server; the turn must not hang)
@@ -560,123 +519,9 @@ When to prefer something else: a deterministic shell rule — a `denyTools`
 list, a command allowlist, a sandbox policy — answers in <1 ms, cannot be
 prompt-injected, and never waits for the 9B to warm up; subagent role pinning
 (`settings.example.json`) already isolates privileged work behind fixed models
-with their own contexts (212 subagent runs on this machine, none through the
+with their own contexts (subagent runs never go through the
 router). LLM tool-call gating earns its confirm-prompt latency only for tool
 arguments no rule can enumerate — prefer rules and pinning first.
-
-## Verification methodology (applied on the reference machine, 2026-12-11)
-
-1. **Unit**: `node bench/test-isSteering.mjs` — 7/7 message shapes green.
-2. **Typecheck**: `tsc --strict --noEmit` against the pi types — clean (a
-   reviewed-by-four-models pass found a state/thinkingLevel parameter mix-up that
-   was a literal type error; the typecheck is part of every change since).
-3. **Dispatch integration**: `pi -p --no-session --mode json`, reading the
-   dispatched model from the assistant `message_start` event:
-   trivial prompt at `:low` → workhorse; race-condition refactor prompt at
-   `:low` → strong (only the classifier could route up); web-research prompt at
-   `:low` → researcher; trivial prompt at `:high` → strong (escalation overrides
-   a `standard` classification).
-4. **Sticky path**: a turn containing one successful tool call produced two
-   assistant requests on the same backend, state intact.
-5. **Fallback**: classifier server stopped — complex prompt at `:low` routed to
-   the workhorse via the level map with `source: "fallback"` logged, no
-   user-visible error; server restarted — the same prompt routed to strong
-   again through the classifier.
-6. **Log**: every decision appends one JSONL line (`source`, routed model, the
-   three probabilities, prompt length — metadata only, never prompt text).
-
-### Reproduce this record
-
-```bash
-npm run typecheck                       # tsc --strict clean
-node bench/test-isSteering.mjs          # unit tests, 7/7 message shapes
-python3 scripts/check-doc-sync.py       # embedded block matches the file
-pi -p --no-session --mode json --model '<provider>/auto:low' 'Reply with exactly: ok'
-```
-
-The dispatch, sticky-turn, and stopped-server fallback runs read the
-`message_start` events and the decision log exactly as described above; they
-are reproducible on any machine with the config in place.
-
-### Auditor-tier verification (added after review round 3)
-
-Dispatch-verified on the reference machine: audit-style prompt (evaluate which
-incident claims the evidence supports) routed to the auditor model with
-pJudgment 0.998; escalated audit prompts route to the strong model. A classifier
-200-body missing the judgment answer terminates after one retry and routes on
-the two remaining answers — guarded by `bench/test-classifyTurn.mjs`, which
-also pins the level-map fallback and the catalog-degrade chain.
-
-### Frontier-tier verification (added after the frontier review rounds)
-
-The unit suites grew to 76 asserts (69 routing in `bench/test-classifyTurn.mjs`,
-7 steering in `bench/test-isSteering.mjs`) covering the no-op-skip cascade,
-the frontier threshold boundaries (49/50 with defaults, the rung below the
-strong rung, `afterRequests: 0` disabling it), the budget gate (cap reached and
-noted once per turn, malformed lines, missing log, a log path that cannot be
-read, manual `max` still ungated past the cap), session struggle memory
-(override on full `provider/model-id` history, no override, auditor turns
-skipped, the no-op when `strong` is the struggled model, promotion with no
-frontier block configured, never the frontier), the frontier config block
-(absent, null, empty, malformed model — the router registers in every case),
-manual `max` with and without a frontier block, the frontier-last degrade
-chain, and the rule that no classifier verdict selects the frontier.
-`npm run typecheck` stays clean under `--strict`.
-
-Both operator scripts ship self-checks instead of a test framework, per repo
-convention: `python3 scripts/frontier-spend.py --self-check` (current-month
-count, other-month ignore, malformed skip) and
-`python3 scripts/session-audit.py --self-check` (turn and answer counts,
-bail-out detection, struggle sessions, subagent run lengths, all from synthetic
-sessions in a temp dir). Both were run against this machine's real decision log
-and session history: the audit reports 348 sessions, 2063 turns and 124
-subagent runs today, against the calibration run's 2058 turns and 118 runs — the
-difference is history since — and no subagent run uses the routed virtual model,
-so the review seats stay pinned.
-
-Docs are gated too: `npm run check:doc` byte-matches the embedded extension
-block, and the leak scan over the tree returns nothing.
-
-### Classifier-suite & telemetry verification (2026-12-14)
-
-The local-classifier suite and evaluable telemetry are held to the same gates:
-`npm test` runs all eight `bench/test-*.mjs` suites (steering, classifyTurn,
-predictedLongModel, decide, riskGate, classifierProvider, codemodeTriage,
-reviewGate) at 483 assertions plus the three Python `--self-check` gates
-(`frontier-spend.py`, `session-audit.py`, `router-insights.py`), all green;
-`npm run typecheck` is `--strict` clean against the Pi 1.10.0 types
-(`scripts/check-types.mjs`, whose release-picker uses numeric semver sorting to
-prefer 1.10.0 over 1.9.x); and `npm run check:doc` byte-matches the embedded
-router block. Every new piece carries tests: `extensions/classifier-provider.ts`
-(registering the configured `/v1/systemone` server as a first-class Pi
-`classifier` provider, `classifier.provider` default `"jev"`),
-`scripts/codemode-triage.mjs` (prow / review-comment / passage batch triage and
-shared `/v1/systemone` client), `scripts/review-gate.mjs` (the review-loop gate
-and position-debiased pairwise judge), and `scripts/router-insights.py`
-(decision-log + Pi session join).
-
-## Classifier benchmark (reference run)
-
-`bench/bench-router.py` runs the exact questions the router asks, through the
-exact HTTP call, across ten varied prompts covering trivial/standard/complex/
-research work and three repetitions per model. Reference results
-(Apple M4 Pro, 48 GB, oMLX, 2026-12-11) are committed in
-`bench/reference-results-2026-12-11-m4pro.json`:
-
-| Model | mean | median | notes |
-|---|---|---|---|
-| `OpenJev-1.1-MLX` (27B, 8-bit) | 1891 ms | 1790 ms | |
-| `OpenJev-Flash-9B-MLX-4bit` | 831 ms | 527 ms | max 8944 ms = cold load |
-
-- routing decisions (threshold 0.5): **0 disagreements on 10/10 prompts**
-- mean \|ΔP(complex)\| 0.069, mean \|ΔP(research)\| 0.057
-- both models perfectly stable rep-to-rep
-
-Decision: the 4-bit 9B is the default (`classifier.model`) — identical routing at
-~⅓ the median latency and ~⅙ the RAM. The 27B answers are only more confident on borderline
-prompts (p 0.93 vs 0.80 against a 0.5 threshold), which does not change decisions.
-Re-run the benchmark whenever a new openjev release lands, or if the decision log
-shows borderline (0.4–0.6) probabilities piling up.
 
 ## Full file
 
