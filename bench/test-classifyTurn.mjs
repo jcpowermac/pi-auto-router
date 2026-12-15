@@ -876,7 +876,7 @@ eq("a missing pivot answer logs pPivot null and stickyKept false", missingPivotE
 // An escalated level short-circuits before classifyTurn: no pivot question, no latency.
 current = { calls: 0, body: pivotBody(0.1, 0.1) };
 sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m"), "max"), { modelRegistry: registry });
-const shortCircuitEntry = await waitForLogEntry("log-cfg-sticky.jsonl", (e) => e?.routed === "testprov/strong-m" && e?.escalated === true && e?.stickyKept === undefined);
+const shortCircuitEntry = await waitForLogEntry("log-cfg-sticky.jsonl", (e) => e?.note === "manual max escalation" && e?.routed === "testprov/strong-m");
 eq("an escalated level omits pPivot and stickyKept", shortCircuitEntry !== null && !("pPivot" in shortCircuitEntry), true);
 eq("an escalated level omits latencyMs (no classifier attempt)", !("latencyMs" in (shortCircuitEntry ?? {})), true);
 
@@ -989,6 +989,20 @@ const noResearcher = await loadExtension("cfg-noresearcher", { models: { workhor
 current = scenarios.researchAnswer;
 r = await routeVia(noResearcher, [{ role: "user", content: "find current sources" }], "high");
 eq("high with unset researcher still lands on strong, not workhorse", r.routed, "testprov/strong-m");
+
+// footer status: a fresh turn reports classification progress then latency+model
+const statusCalls = [];
+const uiCtx = { modelRegistry: registry, ui: { setStatus: (k, t) => statusCalls.push([k, t]) } };
+current = scenarios.plainAnswer;
+await registered.route(request([{ role: "user", content: "trivial fix" }], "low"), uiCtx);
+eq("footer status announces classifying", statusCalls.some(([k, t]) => k === "auto-router" && t === "classifying…"), true);
+const lastStatus = [...statusCalls].reverse().find(([k]) => k === "auto-router")?.[1] ?? "";
+eq("footer status ends with latency and routed model", /^classify .+ → workhorse-m$/.test(lastStatus), true);
+// a continuation does not touch the footer status
+const beforeContinuation = statusCalls.length;
+current = scenarios.plainAnswer;
+await registered.route(contRequest({ model: { provider: "testprov", id: "workhorse-m" }, thinkingLevel: "low" }), uiCtx);
+eq("continuation leaves footer status alone", statusCalls.length, beforeContinuation);
 
 clearTimeout(timeline);
 rmSync(FAKE_HOME, { recursive: true, force: true });

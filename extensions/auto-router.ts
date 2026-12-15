@@ -779,6 +779,18 @@ function escalationTarget(
 	return { target: null, capped };
 }
 
+function shortModel(full: string): string {
+	const i = full.lastIndexOf("/");
+	return i >= 0 ? full.slice(i + 1) : full;
+}
+function fmtLatency(ms: number): string {
+	return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+// bench mocks pass a bare { modelRegistry }; pi always provides ui.
+function setRouterStatus(ctx: ExtensionContext, text: string | undefined): void {
+	(ctx as { ui?: { setStatus?: (k: string, t: string | undefined) => void } }).ui?.setStatus?.("auto-router", text);
+}
+
 function routeTo(
 	request: RouterRequest,
 	ctx: ExtensionContext,
@@ -958,6 +970,7 @@ export default function (pi: ExtensionAPI) {
 			if (CONFIG.frontier && request.thinkingLevel === "max") {
 				const manualState: RouterState = { pComplex: null, pResearch: null, pJudgment: null, model: CONFIG.frontier.model, source: "state" };
 				log({ ...(sid ? { sessionId: sid } : {}), reason: request.reason, source: "state", routed: CONFIG.frontier.model, note: "manual frontier escalation" });
+				setRouterStatus(ctx, `${request.thinkingLevel} (no classify)`);
 				return routeTo(request, ctx, CONFIG.frontier.model, manualState);
 			}
 			// New user message: the decision model judges the work. A selected
@@ -980,8 +993,10 @@ export default function (pi: ExtensionAPI) {
 					promptChars: lastUserText(request.messages).length,
 					note: `manual ${request.thinkingLevel} escalation`,
 				});
+				setRouterStatus(ctx, `${request.thinkingLevel} (no classify)`);
 				return routeTo(request, ctx, CONFIG.models.strong, manualState);
 			}
+			setRouterStatus(ctx, "classifying…");
 			const { verdict, latencyMs, pivotAsked } = await classifyTurn(request);
 			let model: string;
 			let source: RouterState["source"];
@@ -1046,6 +1061,11 @@ export default function (pi: ExtensionAPI) {
 				note = `session struggle memory: ${struggle.count} long turns on ${model}`;
 				model = CONFIG.models.strong;
 			}
+			setRouterStatus(ctx, latencyMs === null
+				? "classify skipped (no prompt)"
+				: verdict === null
+					? `classify unavailable (${fmtLatency(latencyMs)}) → ${shortModel(model)}`
+					: `classify ${fmtLatency(latencyMs)} → ${shortModel(model)}`);
 			const state: RouterState = {
 				pComplex: verdict?.pComplex ?? null,
 				pResearch: verdict?.pResearch ?? null,
