@@ -20,17 +20,12 @@
 // Run: node bench/test-reviewGate.mjs
 
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { createHttpClassifier } from "./codemode-triage.mjs";
+import { createHttpClassifier, loadClassifierConfig } from "./codemode-triage.mjs";
 
 const DIFF_CHARS = 4_000;
 const REVIEW_CHARS = 8_000;
-const CONFIG_PATH = join(homedir(), ".pi", "agent", "auto-router.json");
-const DEFAULT_URL = "http://127.0.0.1:8000/v1/systemone";
-const DEFAULT_MODEL = "OpenJev-Flash-9B-MLX-4bit";
 const USAGE =
 	"usage: node scripts/review-gate.mjs review --review <file|-> [--diff <file>] [--threshold 0.6] [--url <url>] [--model <id>] [--key <key>]\n" +
 	'       node scripts/review-gate.mjs judge --task "..." --candidate a.txt --candidate b.txt [...] [--url <url>] [--model <id>] [--key <key>]';
@@ -147,15 +142,6 @@ export async function judgeCandidates({ task, candidates } = {}, classifyFn, opt
 	return { winnerIndex, winnerName: winnerIndex === null ? null : items[winnerIndex].name, pairs };
 }
 
-/** The `classifier` block of ~/.pi/agent/auto-router.json, or empty when unreadable. */
-const readClassifierConfig = () => {
-	try {
-		return JSON.parse(readFileSync(CONFIG_PATH, "utf8"))?.classifier ?? {};
-	} catch {
-		return {};
-	}
-};
-
 const readFile = (path, fail) => {
 	try {
 		return path === "-" ? readFileSync(0, "utf8") : readFileSync(path, "utf8");
@@ -184,11 +170,11 @@ const main = async () => {
 	});
 	const command = positionals[0];
 	if (command !== "review" && command !== "judge") fail(`unknown command ${command ?? "(none)"}`);
-	const config = readClassifierConfig();
+	const config = loadClassifierConfig();
 	const classifyFn = createHttpClassifier({
-		url: values.url ?? config.url ?? DEFAULT_URL,
-		model: values.model ?? config.model ?? DEFAULT_MODEL,
-		key: values.key ?? config.key ?? "",
+		url: values.url ?? config.url,
+		model: values.model ?? config.model,
+		key: values.key ?? config.key,
 		timeoutMs: config.timeoutMs,
 	});
 	let output;

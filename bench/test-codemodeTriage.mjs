@@ -269,4 +269,39 @@ globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => JSON.
 const malformed = await createHttpClassifier({ url: "http://classifier.test/v1/systemone", model: "m" })({ state: { prompt: "p" }, questions: { actionable: wireQuestions.actionable } });
 eq("http: malformed body is stopReason error", malformed.stopReason, "error");
 
+/* ---------- probability bounds and score indices ---------- */
+
+const scoreAnswer = (probabilities) => async () => ({ ok: true, status: 200, json: async () => ({ answers: { severity: { type: "choice", choice: "3", probabilities } } }) });
+
+// A score question answered with label keys instead of the wire indices 0..n-1
+// is an error: read as an expected value it is NaN, and a NaN severity would
+// fail open as an actionable review comment.
+globalThis.fetch = async () => ({
+	ok: true,
+	status: 200,
+	json: async () => ({
+		answers: {
+			kind: { type: "choice", choice: "blocking_bug", probabilities: { blocking_bug: 0.9, actionable_improvement: 0.05, nit_or_praise_or_bot: 0.05 } },
+			severity: { probabilities: { low: 0.8, high: 0.2 } },
+		},
+	}),
+});
+const labelledScore = await triageReviewComments([{ id: "labels", body: "MARKLABEL" }], createHttpClassifier({ url: "http://classifier.test/v1/systemone", model: "m" }));
+eq("http: label-keyed score probabilities are an error", labelledScore.errors, 1);
+eq("http: label-keyed score fails closed, not open", labelledScore.actionable, []);
+
+// Probabilities are bounded to [0, 1]: a logit is not a probability.
+globalThis.fetch = scoreAnswer({ "0": 0.1, "1": 0.2, "2": 0.3, "3": 1.4 });
+const aboveOne = await createHttpClassifier({ url: "http://classifier.test/v1/systemone", model: "m" })({ state: { prompt: "p" }, questions: { severity: wireQuestions.severity } });
+eq("http: probability above 1 is stopReason error", aboveOne.stopReason, "error");
+
+globalThis.fetch = scoreAnswer({ "0": 0.1, "1": 0.2, "2": 0.3, "3": -0.4 });
+const belowZero = await createHttpClassifier({ url: "http://classifier.test/v1/systemone", model: "m" })({ state: { prompt: "p" }, questions: { severity: wireQuestions.severity } });
+eq("http: negative probability is stopReason error", belowZero.stopReason, "error");
+
+// An index key the criteria do not have also errors, never a partial sum.
+globalThis.fetch = scoreAnswer({ "0": 0.5, "2": 0.5 });
+const missingIndex = await createHttpClassifier({ url: "http://classifier.test/v1/systemone", model: "m" })({ state: { prompt: "p" }, questions: { severity: wireQuestions.severity } });
+eq("http: missing score index is stopReason error", missingIndex.stopReason, "error");
+
 process.exit(failed ? 1 : 0);

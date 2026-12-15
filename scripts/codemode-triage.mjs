@@ -176,23 +176,28 @@ const wireQuestion = (question) => {
 	return { type: "choice", instructions: question.instructions, criteria: { ...question.criteria } };
 };
 
+const isProbability = (value) => Number.isFinite(value) && value >= 0 && value <= 1;
 const isValidProbs = (probs) => {
 	if (typeof probs !== "object" || probs === null) return false;
 	const entries = Object.entries(probs);
 	if (entries.length === 0) return false;
-	return entries.every(([, v]) => Number.isFinite(v));
+	return entries.every(([, v]) => isProbability(v));
 };
 
 const readWireAnswer = (question, answer) => {
 	if (question.type === "bool") {
 		const probability = answer.probabilities?.yes ?? answer.noul;
-		return Number.isFinite(probability) ? { type: "bool", probability } : undefined;
+		return isProbability(probability) ? { type: "bool", probability } : undefined;
 	}
 	if (question.type === "score") {
 		if (answer.type === "score" && Number.isFinite(answer.score)) return { type: "score", score: answer.score };
-		if (!isValidProbs(answer.probabilities)) return undefined;
-		const score = Object.entries(answer.probabilities).reduce((sum, [key, p]) => sum + Number(key) * num(p), 0);
-		return { type: "score", score };
+		const probabilities = answer.probabilities ?? {};
+		if (!isValidProbs(probabilities)) return undefined;
+		// The wire criteria are the indices "0".."n-1": label keys or a missing
+		// index must fail here, never become a NaN expected value.
+		const indices = question.criteria.map((_, index) => String(index));
+		if (Object.keys(probabilities).length !== indices.length || indices.some((key) => !(key in probabilities))) return undefined;
+		return { type: "score", score: indices.reduce((sum, key, index) => sum + index * probabilities[key], 0) };
 	}
 	if (!isValidProbs(answer.probabilities)) return undefined;
 	return {
@@ -229,22 +234,24 @@ export function createHttpClassifier({ url, model, key, timeoutMs = 30_000 }) {
 			return fail(error instanceof Error ? error.message : String(error));
 		}
 		const wireAnswers = body?.answers ?? {};
-		const answers = Object.fromEntries(
-			Object.entries(context.questions ?? {})
-				.map(([id, question]) => [id, readWireAnswer(question, wireAnswers[id] ?? {})])
-				.filter(([, answer]) => answer !== undefined),
-		);
+		const answers = {};
+		for (const [id, question] of Object.entries(context.questions ?? {})) {
+			const answer = readWireAnswer(question, wireAnswers[id] ?? {});
+			if (answer === undefined) return fail(`invalid answer for question "${id}"`);
+			answers[id] = answer;
+		}
 		return { ...base, answers, stopReason: "stop" };
 	};
 }
 
-/** The `classifier` block of ~/.pi/agent/auto-router.json, or empty when unreadable. */
-const readClassifierConfig = () => {
+/** The `classifier` block of ~/.pi/agent/auto-router.json with the endpoint
+ * defaults applied: the one config reader the CLIs over it share. */
+export const loadClassifierConfig = (configPath = CONFIG_PATH) => {
+	let config = {};
 	try {
-		return JSON.parse(readFileSync(CONFIG_PATH, "utf8"))?.classifier ?? {};
-	} catch {
-		return {};
-	}
+		config = JSON.parse(readFileSync(configPath, "utf8"))?.classifier ?? {};
+	} catch {}
+	return { url: config.url ?? DEFAULT_URL, model: config.model ?? DEFAULT_MODEL, key: config.key ?? "", timeoutMs: config.timeoutMs };
 };
 
 const main = async () => {
@@ -266,16 +273,16 @@ const main = async () => {
 	});
 	if (!values.mode || !values.input) fail("--mode and --input are required");
 	if (!["prow", "reviews", "passages"].includes(values.mode)) fail(`unknown mode ${values.mode}`);
-	const config = readClassifierConfig();
+	const config = loadClassifierConfig();
 	const options = {
 		threshold: values.threshold === undefined ? 0.5 : Number(values.threshold),
 		concurrency: values.concurrency === undefined ? 4 : Number(values.concurrency),
 	};
 	if (!Number.isFinite(options.threshold) || !Number.isFinite(options.concurrency)) fail("--threshold and --concurrency must be numbers");
 	const classifyFn = createHttpClassifier({
-		url: values.url ?? config.url ?? DEFAULT_URL,
-		model: values.model ?? config.model ?? DEFAULT_MODEL,
-		key: values.key ?? config.key ?? "",
+		url: values.url ?? config.url,
+		model: values.model ?? config.model,
+		key: values.key ?? config.key,
 		timeoutMs: config.timeoutMs,
 	});
 	let input;

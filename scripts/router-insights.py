@@ -81,9 +81,12 @@ def prob_stats(values):
 
 def numeric(entry, key):
     """The entry's value for `key` when it is a real number (not a bool, not a
-    missing or null field a legacy line never wrote)."""
+    missing or null field a legacy line never wrote, and not a non-finite
+    `NaN`/`Infinity` a hand-edited log can carry — those poison percentiles)."""
     value = entry.get(key)
-    return None if isinstance(value, bool) or not isinstance(value, (int, float)) else value
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def counts(entries, key):
@@ -105,10 +108,16 @@ def is_routing(entry):
 
 
 def is_fresh(entry):
-    """A new user message. Mid-turn steering reuses also log reason `user`,
-    so a fresh line with `source: "state"` and no `pComplex` is a
-    `:high`/`:max` short-circuit and one with a `pComplex` is a reuse."""
-    return is_routing(entry) and entry.get("reason") == "user"
+    """A new user message. Mid-turn steering reuses also log reason `user` and
+    `source: "state"`, so only a state line without a `pComplex` is fresh: a
+    `:high`/`:max` short-circuit that never asked the classifier. A state line
+    carrying a `pComplex` reuses the turn's stored verdict, so counting it would
+    inflate fresh turns, routes and probability samples with a duplicate."""
+    return (
+        is_routing(entry)
+        and entry.get("reason") == "user"
+        and not (entry.get("source") == "state" and "pComplex" in entry)
+    )
 
 
 def routing_report(entries):
@@ -303,6 +312,9 @@ LOG_LINES = [
     '{"ts":"2026-12-02T00:04:00.000Z","sessionId":"s1","reason":"user","source":"state","routed":"prov/frontier","note":"manual frontier escalation"}',
     # Mid-turn steering reuses the turn's stored verdict: source state, pComplex present.
     '{"ts":"2026-12-02T00:05:00.000Z","sessionId":"s1","reason":"user","source":"state","routed":"prov/strong","pComplex":0.8,"pResearch":0.1,"pJudgment":0.05}',
+    '{"ts":"2026-12-02T00:05:30.000Z","sessionId":"s1","reason":"user","source":"state","routed":"prov/frontier","pComplex":0.2}',
+    # Non-finite verdicts a hand-edited or buggy line can carry.
+    '{"ts":"2026-12-02T00:06:00.000Z","sessionId":"s1","reason":"user","source":"classifier","routed":"prov/workhorse","pComplex":NaN,"pResearch":Infinity,"pJudgment":-Infinity}',
     # Continuation turns: deterministic rung, then the loopGate escalation.
     '{"ts":"2026-12-03T00:00:00.000Z","sessionId":"s1","reason":"continuation","source":"state","routed":"prov/strong","answers":12,"toolErrors":0,"note":"turn hit 12 requests on prov/workhorse; escalating to prov/strong (threshold 10)"}',
     '{"ts":"2026-12-03T00:01:00.000Z","sessionId":"s1","reason":"continuation","source":"state","routed":"prov/strong","answers":9,"toolErrors":2,"note":"loopGate escalated (pLooping=0.9)"}',
@@ -348,14 +360,27 @@ def self_check():
         report = analyse(read_entries(log_path), sessions_root)
         routing = report["routing"]
         assert routing["freshTurns"] == 9, routing
-        assert routing["byModel"]["prov/workhorse"] == {"count": 5, "share": 0.5556}, routing["byModel"]
+        assert routing["byModel"]["prov/workhorse"] == {"count": 6, "share": 0.6667}, routing["byModel"]
         assert routing["byModel"]["prov/frontier"] == {"count": 1, "share": 0.1111}, routing["byModel"]
-        assert routing["bySource"]["classifier"] == {"count": 5, "share": 0.5556}, routing["bySource"]
+        assert routing["bySource"]["classifier"] == {"count": 6, "share": 0.6667}, routing["bySource"]
         assert routing["bySource"]["fallback"] == {"count": 1, "share": 0.1111}, routing["bySource"]
         assert routing["shortCircuits"] == 2, "only the state lines without a verdict saved a classifier call"
-        assert routing["probs"]["pComplex"] == {"median": 0.475, "p90": 0.8, "max": 0.8, "samples": 6, "borderline": 0.3333}, routing["probs"]["pComplex"]
-        assert routing["probs"]["pResearch"]["borderline"] == 0.1667, routing["probs"]["pResearch"]
+        assert routing["probs"]["pComplex"] == {"median": 0.45, "p90": 0.8, "max": 0.8, "samples": 5, "borderline": 0.4}, routing["probs"]["pComplex"]
+        assert routing["probs"]["pResearch"]["borderline"] == 0.2, routing["probs"]["pResearch"]
         assert routing["recalibrate"] is True, "a third of pComplex in the border band argues for a re-benchmark"
+
+        # A steering reuse logs reason `user` with `source: "state"` and the
+        # turn's stored verdict: it is not a fresh turn, a route or a sample.
+        reuse = {"reason": "user", "source": "state", "routed": "prov/frontier", "pComplex": 0.2}
+        fresh = {"reason": "user", "source": "classifier", "routed": "prov/workhorse", "pComplex": 0.5}
+        assert routing_report([fresh, reuse]) == routing_report([fresh]), "a mid-turn steering reuse is not a fresh turn"
+        # NaN and Infinity are not numbers: ignored, never sorted into percentiles.
+        poisoned = routing_report([
+            {**fresh, "pComplex": 0.8},
+            {**fresh, "pComplex": float("nan")},
+            {**fresh, "pComplex": float("inf"), "pResearch": float("-inf")},
+        ])
+        assert poisoned["probs"]["pComplex"] == {"median": 0.8, "p90": 0.8, "max": 0.8, "samples": 1, "borderline": 0}, poisoned["probs"]
 
         sticky = report["stickiness"]
         assert sticky["eligible"] == 2, sticky

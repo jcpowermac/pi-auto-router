@@ -5,6 +5,8 @@
 //
 // Run: node bench/test-reviewGate.mjs
 
+import { readFileSync } from "node:fs";
+import { loadClassifierConfig } from "../scripts/codemode-triage.mjs";
 import { evaluateReview, judgeCandidates } from "../scripts/review-gate.mjs";
 
 let failed = 0;
@@ -235,5 +237,17 @@ const raw = await judgeCandidates(
 );
 eq("judge: string candidates work", raw.winnerIndex, 0);
 eq("judge: string candidate name is the string", raw.winnerName, "RAW-FIRST");
+
+/* ---------- one classifier config reader ---------- */
+
+// review-gate.mjs and codemode-triage.mjs serve the same classifier endpoint,
+// so the endpoint config lives in codemode-triage.mjs only.
+const source = readFileSync(new URL("../scripts/review-gate.mjs", import.meta.url), "utf8");
+ok("config: review-gate imports the shared reader", source.includes("loadClassifierConfig"));
+ok("config: review-gate has no second config reader", !source.includes("readClassifierConfig") && !source.includes("CONFIG_PATH"));
+const fallbackConfig = loadClassifierConfig("/nonexistent/auto-router.json");
+ok("config: an unreadable config falls back to the default endpoint", fallbackConfig.url.endsWith("/v1/systemone"));
+ok("config: an unreadable config falls back to the default model", typeof fallbackConfig.model === "string" && fallbackConfig.model.length > 0);
+eq("config: no key without a config file", fallbackConfig.key, "");
 
 process.exit(failed ? 1 : 0);
