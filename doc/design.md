@@ -348,8 +348,12 @@ stateDiagram-v2
     Escalated --> Escalated: continuation, retry or steering keep the escalated model
     Fresh --> Fresh: steering reuses state.model and the next user message replaces the state
     Escalated --> Fresh: next user message replaces the state
-    note right of NoState: a direct request reads the workhorse and returns the state untouched
-    note right of Fresh: stickySession: a same-task follow-up (pPivot < pivotThreshold) keeps the previous turn's model in the new state; a fresh high/max/xhigh turn without tags short-circuits with no classifier call
+    note right of NoState
+        a direct request reads the workhorse and returns the state untouched
+    end note
+    note right of Fresh
+        stickySession keeps the previous turn's model when pPivot is below pivotThreshold; fresh high/max/xhigh turns without tags short-circuit with no classifier call
+    end note
 ```
 
 ## Classifier protocol
