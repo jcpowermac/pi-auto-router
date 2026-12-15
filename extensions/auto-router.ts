@@ -998,7 +998,7 @@ export default function (pi: ExtensionAPI) {
 				// request does not land on the research model.
 				const judgment =
 					verdict.pJudgment !== undefined && verdict.pJudgment >= CONFIG.threshold && !complex && !!CONFIG.models.auditor;
-				const research = verdict.pResearch >= CONFIG.threshold && !complex && !judgment;
+				const research = verdict.pResearch >= CONFIG.threshold && !complex && !judgment && CONFIG.models.researcher !== CONFIG.models.workhorse;
 				model = judgment
 					? CONFIG.models.auditor ?? CONFIG.models.workhorse
 					: research
@@ -1060,7 +1060,7 @@ export default function (pi: ExtensionAPI) {
 				reason: request.reason,
 				source,
 				routed: model,
-				escalated,
+				escalated: escalatedMax || (escalatedHigh && model === CONFIG.models.strong),
 				pComplex: state.pComplex,
 				pResearch: state.pResearch,
 				pJudgment: state.pJudgment,

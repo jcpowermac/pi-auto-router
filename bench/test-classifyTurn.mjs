@@ -587,12 +587,12 @@ eq("xhigh short-circuits to the strong model", r.routed, "testprov/strong-m");
 eq("xhigh short-circuit makes no classifier call", current.calls, 0);
 eq("xhigh short-circuit state is the manual escalation", r.source, "state");
 // With tags enabled the same pass still runs, so guardrail tags stay logged.
-// `high` is not short-circuited either way: it classifies and lands on strong
-// unless judgment/research wins, so tags only add logging at this level.
+// `max` is short-circuited without tags, so this only holds while the tags
+// block forces the classifier pass.
 current = { calls: 0, body: taggedBody };
-r = await routeVia(tagged, [{ role: "user", content: "small fix" }], "high");
-eq("high with tags still classifies for the tags", current.calls, 1);
-eq("high with tags routes to strong", r.routed, "testprov/strong-m");
+r = await routeVia(tagged, [{ role: "user", content: "small fix" }], "max");
+eq("max with tags still classifies for the tags", current.calls, 1);
+eq("max with tags routes to strong", r.routed, "testprov/strong-m");
 eq("high with tags logs the tag answers", JSON.stringify(r.tags), JSON.stringify({ touches_auth: "yes", touches_database: "no", docs_only: "yes" }));
 
 // --- direct dispatch: a registry classifier on ctx is never used ---
@@ -984,6 +984,11 @@ current = { calls: 0, body: loopBody };
 ir = await registered.route(loopRequest(identTurn, loopState), { modelRegistry: registry });
 eq("no loopGate block disables identical escalation", ir.model.provider + "/" + ir.model.id, "testprov/workhorse-m");
 eq("no loopGate block makes no classifier call", current.calls, 0);
+
+const noResearcher = await loadExtension("cfg-noresearcher", { models: { workhorse: "testprov/workhorse-m", strong: "testprov/strong-m" } });
+current = scenarios.researchAnswer;
+r = await routeVia(noResearcher, [{ role: "user", content: "find current sources" }], "high");
+eq("high with unset researcher still lands on strong, not workhorse", r.routed, "testprov/strong-m");
 
 clearTimeout(timeline);
 rmSync(FAKE_HOME, { recursive: true, force: true });

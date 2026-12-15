@@ -6,7 +6,7 @@ Reads the router's decision log (`~/.pi/agent/auto-router.jsonl`) and, when a
 (`~/.pi/agent/sessions/<project>/<timestamp>_<id>.jsonl`) for token and cache usage:
 
 1. Routing       — fresh turns, shares by routed model and source, the
-                   `:high`/`:max` short-circuits (classifier calls saved), and
+                   `:max`/`:xhigh` short-circuits (classifier calls saved), and
                    the pComplex/pResearch/pJudgment spreads plus the
                    borderline band (0.4 <= p < 0.6) that argues for
                    re-benchmarking the classifier.
@@ -110,7 +110,7 @@ def is_routing(entry):
 def is_fresh(entry):
     """A new user message. Mid-turn steering reuses also log reason `user` and
     `source: "state"`, so only a state line without a `pComplex` is fresh: a
-    `:high`/`:max` short-circuit that never asked the classifier. A state line
+    `:max`/`:xhigh` short-circuit that never asked the classifier. A state line
     carrying a `pComplex` reuses the turn's stored verdict, so counting it would
     inflate fresh turns, routes and probability samples with a duplicate."""
     return (
@@ -277,7 +277,7 @@ def render(report):
     lines.append(f"routing ({routing['freshTurns']} fresh turns)")
     lines.append(f"  routed:   {format_counts(routing['byModel'])}")
     lines.append(f"  source:   {format_counts(routing['bySource'])}")
-    lines.append(f"  :high/:max short-circuits: {routing['shortCircuits']} (classifier calls saved)")
+    lines.append(f"  :max/:xhigh short-circuits: {routing['shortCircuits']} (classifier calls saved)")
     for key, stats in routing["probs"].items():
         lines.append(f"  {key}: median {stats['median']:g}  p90 {stats['p90']:g}  borderline {stats['borderline']:.1%} of {stats['samples']}")
     if routing["recalibrate"]:
@@ -307,7 +307,7 @@ LOG_LINES = [
     '{"ts":"2026-12-02T00:00:00.000Z","sessionId":"s1","reason":"user","source":"classifier","routed":"prov/strong","escalated":false,"pComplex":0.8,"pResearch":0.1,"pJudgment":0.05,"promptChars":40,"pPivot":0.9,"stickyKept":false,"latencyMs":120}',
     '{"ts":"2026-12-02T00:01:00.000Z","sessionId":"s1","reason":"user","source":"classifier","routed":"prov/workhorse","escalated":false,"pComplex":0.05,"pResearch":0.05,"pJudgment":0.02,"promptChars":40,"pPivot":0.05,"stickyKept":true,"latencyMs":90}',
     '{"ts":"2026-12-02T00:02:00.000Z","sessionId":"s1","reason":"user","source":"fallback","routed":"prov/workhorse","escalated":false,"pComplex":null,"pResearch":null,"pJudgment":null,"promptChars":5}',
-    # :high / :max short-circuits — the classifier was never asked.
+    # :max / :xhigh short-circuits — the classifier was never asked.
     '{"ts":"2026-12-02T00:03:00.000Z","sessionId":"s1","reason":"user","source":"state","routed":"prov/strong","escalated":true,"promptChars":8,"note":"manual high escalation"}',
     '{"ts":"2026-12-02T00:04:00.000Z","sessionId":"s1","reason":"user","source":"state","routed":"prov/frontier","note":"manual frontier escalation"}',
     # Mid-turn steering reuses the turn's stored verdict: source state, pComplex present.
