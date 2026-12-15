@@ -150,7 +150,7 @@ function readAnswer(id: string, question: ClassifierQuestion, answer: Record<str
 	if (question.type === "choice") {
 		const probabilities = readProbabilities(answer.probabilities);
 		if (!probabilities) return `invalid probabilities for choice question "${id}"`;
-		const choice = typeof answer.choice === "string" ? answer.choice : argmax(probabilities);
+		const choice = typeof answer.choice === "string" && answer.choice in probabilities ? answer.choice : argmax(probabilities);
 		return { type: "choice", choice, probabilities, confidence: peakConfidence(answer, Object.values(probabilities)) };
 	}
 	if (question.type === "bool") {

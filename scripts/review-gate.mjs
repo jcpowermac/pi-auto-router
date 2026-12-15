@@ -50,7 +50,7 @@ const CONFIDENCE_CRITERIA = {
 	sure: "One answer is clearly better",
 	unsure: "It is close, ambiguous, or neither answer is usable",
 };
-const hasValidProbs = (probs) => typeof probs === "object" && probs !== null && Object.keys(probs).length > 0 && Object.values(probs).every((v) => Number.isFinite(v));
+const hasValidProbs = (probs) => typeof probs === "object" && probs !== null && Object.keys(probs).length > 0 && Object.values(probs).every((v) => Number.isFinite(v) && v >= 0 && v <= 1);
 
 const stopError = (result) =>
 	String(result?.errorMessage ?? `classifier stopped: ${result?.stopReason ?? "no result"}`);

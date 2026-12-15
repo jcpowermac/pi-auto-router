@@ -462,11 +462,11 @@ function log(entry: Record<string, unknown>): void {
 		.catch(() => {});
 }
 
-/** A usable probability: a finite number. Anything else counts as a missing
+/** A usable probability: a finite number in [0, 1]. Anything else counts as a missing
  * answer (the same guard extensions/risk-gate.ts got) so a wrong-typed body
  * drives the existing retry/fallback paths instead of flowing a string into
  * the tier decision. */
-const isProb = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+const isProb = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
 
 /** Map one classifier response body to tag values. A missing or wrong-typed
  * answer is "unknown" — never a retry, never a failed turn. */

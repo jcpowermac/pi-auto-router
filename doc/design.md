@@ -387,7 +387,7 @@ When a `tags` block is enabled in the config, the **same pass** also answers
 up to five binary guardrail questions — `touches_auth`, `touches_database`,
 `touches_deploy`, `security_sensitive`, `docs_only` — whose criteria live in
 `TAG_QUESTIONS` in the source. There is no second call: the questions ride
-`classifyOnce`'s payload, so the cost is a few hundred extra prompt tokens.
+`classifyTurnVerdict`'s payload, so the cost is a few hundred extra prompt tokens.
 A tag answer is `P(yes) ≥ threshold → "yes"`, below → `"no"`; a missing or
 wrong-typed answer is `"unknown"`, and that is its whole failure mode: tags
 are parsed outside the complexity/research/judgment requirement, trigger
@@ -1121,11 +1121,11 @@ function log(entry: Record<string, unknown>): void {
 		.catch(() => {});
 }
 
-/** A usable probability: a finite number. Anything else counts as a missing
+/** A usable probability: a finite number in [0, 1]. Anything else counts as a missing
  * answer (the same guard extensions/risk-gate.ts got) so a wrong-typed body
  * drives the existing retry/fallback paths instead of flowing a string into
  * the tier decision. */
-const isProb = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+const isProb = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
 
 /** Map one classifier response body to tag values. A missing or wrong-typed
  * answer is "unknown" — never a retry, never a failed turn. */

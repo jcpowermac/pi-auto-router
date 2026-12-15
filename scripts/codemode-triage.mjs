@@ -202,7 +202,7 @@ const readWireAnswer = (question, answer) => {
 	if (!isValidProbs(answer.probabilities)) return undefined;
 	return {
 		type: "choice",
-		choice: typeof answer.choice === "string" ? answer.choice : argmax(answer.probabilities),
+		choice: typeof answer.choice === "string" && answer.choice in answer.probabilities ? answer.choice : argmax(answer.probabilities),
 		probabilities: answer.probabilities,
 	};
 };
@@ -228,7 +228,7 @@ export function createHttpClassifier({ url, model, key, timeoutMs = 30_000 }) {
 				}),
 				signal: options?.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
 			});
-			if (!response.ok) return fail(`classifier responded ${response.status}`);
+			if (!response.ok) { await response.body?.cancel()?.catch(() => {}); return fail(`classifier responded ${response.status}`); }
 			body = await response.json();
 		} catch (error) {
 			return fail(error instanceof Error ? error.message : String(error));
@@ -251,7 +251,8 @@ export const loadClassifierConfig = (configPath = CONFIG_PATH) => {
 	try {
 		config = JSON.parse(readFileSync(configPath, "utf8"))?.classifier ?? {};
 	} catch {}
-	return { url: config.url ?? DEFAULT_URL, model: config.model ?? DEFAULT_MODEL, key: config.key ?? "", timeoutMs: config.timeoutMs };
+	const rawTimeout = Number(config.timeoutMs);
+	return { url: config.url ?? DEFAULT_URL, model: config.model ?? DEFAULT_MODEL, key: config.key ?? "", timeoutMs: Number.isFinite(rawTimeout) ? Math.max(1_000, rawTimeout) : undefined };
 };
 
 const main = async () => {
@@ -278,7 +279,8 @@ const main = async () => {
 		threshold: values.threshold === undefined ? 0.5 : Number(values.threshold),
 		concurrency: values.concurrency === undefined ? 4 : Number(values.concurrency),
 	};
-	if (!Number.isFinite(options.threshold) || !Number.isFinite(options.concurrency)) fail("--threshold and --concurrency must be numbers");
+	if (!Number.isFinite(options.threshold) || options.threshold < 0 || options.threshold > 1) fail("--threshold must be a number between 0 and 1");
+	if (!Number.isFinite(options.concurrency) || options.concurrency < 1) fail("--concurrency must be a number >= 1");
 	const classifyFn = createHttpClassifier({
 		url: values.url ?? config.url,
 		model: values.model ?? config.model,
