@@ -796,7 +796,6 @@ eq("loop_check escalate has no routed field", !("routed" in (escCheck ?? {})), t
 const escLine = await waitForLogEntry("log-cfg-loop.jsonl", (e) => e?.routed === "testprov/strong-m" && e?.sessionId === "sess-abc" && String(e?.note ?? "").startsWith("loopGate escalated"));
 eq("loopGate escalation line carries answers", escLine?.answers, 6);
 eq("loopGate escalation line carries toolErrors", escLine?.toolErrors, 0);
-eq
 current = { calls: 0, error: new Error("connection refused") };
 lr = await loopGateExt.route(loopRequest(loopTurn(6), loopState), sidCtx);
 eq("an error verdict fails open to sticky", lr.model.provider + "/" + lr.model.id, "testprov/workhorse-m");

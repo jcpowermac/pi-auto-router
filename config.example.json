@@ -58,6 +58,6 @@
 	"promoteLongAt": 0,
 	"escalateAfterRequests": 25,
 	"logFile": "~/.pi/agent/auto-router.jsonl",
-	"contextWindow": 200000,
+	"contextWindow": 1000000,
 	"maxTokens": 65536
 }

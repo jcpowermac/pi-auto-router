@@ -3,7 +3,7 @@
 
 Reads the router's decision log (`~/.pi/agent/auto-router.jsonl`) and, when a
 `sessionId` is present, joins it to Pi's own session records
-(`~/.pi/agent/sessions/<project>/<id>.jsonl`) for token and cache usage:
+(`~/.pi/agent/sessions/<project>/<timestamp>_<id>.jsonl`) for token and cache usage:
 
 1. Routing       — fresh turns, shares by routed model and source, the
                    `:high`/`:max` short-circuits (classifier calls saved), and
@@ -211,11 +211,13 @@ def session_usage(path):
 def session_index(sessions_root):
     """Pi names a session file `<project>/<timestamp>_<session-id>.jsonl`, so
     the id is the last underscore-separated part of the stem. One directory
-    walk keys every id; a per-id glob would re-walk the tree each time."""
+    walk keys every id; a per-id glob would re-walk the tree each time.
+    Subagent run sessions at depth 4 are not indexed."""
     index = {}
     for path in sessions_root.glob("*/*.jsonl"):
+        if path.stem.endswith("_transcript"):
+            continue
         index.setdefault(path.stem.rsplit("_", 1)[-1], path)
-        index.setdefault(path.stem, path)
     return index
 
 
@@ -341,7 +343,7 @@ def self_check():
         sessions_root = root / "sessions"
         project = sessions_root / "proj"
         project.mkdir(parents=True)
-        (project / "s1.jsonl").write_text("\n".join(SESSION_LINES) + "\n")
+        (project / "2026-12-02T00-00-00-000Z_s1.jsonl").write_text("\n".join(SESSION_LINES) + "\n")
 
         report = analyse(read_entries(log_path), sessions_root)
         routing = report["routing"]

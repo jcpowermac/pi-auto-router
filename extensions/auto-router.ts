@@ -408,17 +408,20 @@ function repeatedFailedToolCall(messages: readonly Message[], minRepeats: number
 	if (minRepeats <= 0) return null;
 	const calls = new Map<string, { name: string; sig: string }>();
 	const counts = new Map<string, { name: string; count: number }>();
+	let batchCounted = new Set<string>();
 	for (let i = lastUserIndex(messages) + 1; i < messages.length; i++) {
 		const message = messages[i];
 		if (message.role === "assistant" && Array.isArray(message.content)) {
+			batchCounted = new Set();
 			for (const block of message.content) {
 				if (block.type === "toolCall") calls.set(block.id, { name: block.name, sig: block.name + ":" + stableStringify(block.arguments) });
 			}
 		} else if (message.role === "toolResult") {
-			// Synthetic test fixtures may carry only toolName; real results carry toolCallId.
-			const call = calls.get(message.toolCallId || message.toolName);
+			const call = calls.get(message.toolCallId);
 			if (!call) continue;
+			if (batchCounted.has(call.sig)) continue;
 			if (message.isError === true) {
+				batchCounted.add(call.sig);
 				const entry = counts.get(call.sig) ?? { name: call.name, count: 0 };
 				entry.count++;
 				if (entry.count >= minRepeats) return { toolName: entry.name, count: entry.count };
@@ -622,7 +625,8 @@ async function classifyTurnVerdict(request: RouterRequest, ctx: ExtensionContext
 	const questions = freshQuestions(prevText !== "");
 	const classifierModel = findClassifier(ctx);
 	if (classifierModel && typeof ctx.modelRegistry.classify === "function") {
-		const result = await ctx.modelRegistry.classify(classifierModel, { state, questions }, { signal: request.signal });
+		const sid = sessionId(ctx);
+		const result = await ctx.modelRegistry.classify(classifierModel, { state, questions }, { signal: request.signal, ...(sid ? { sessionId: sid } : {}) });
 		return result.stopReason === "stop" ? verdictFrom(result.answers) : null;
 	}
 	for (let attempt = 0; ; attempt++) {
@@ -772,6 +776,7 @@ function escalationTarget(
 	answers: number,
 	reason: string,
 	capNoted: boolean,
+	sid?: string,
 ): { target: string | null; capped: boolean } {
 	if (stickyFull === CONFIG!.models.auditor) return { target: null, capped: false }; // long judge turns are normal
 	let capped = false;
@@ -780,7 +785,7 @@ function escalationTarget(
 		const maxRequestsPerMonth = Math.floor(frontier.budgetUsd / frontier.assumedCostPerRequestUsd);
 		if (frontierRequestsThisMonth(CONFIG!.logFile, frontier.model) < maxRequestsPerMonth) return { target: frontier.model, capped: false };
 		capped = true;
-		if (!capNoted) log({ reason, source: "state", note: "frontier budget cap reached" });
+		if (!capNoted) log({ ...(sid ? { sessionId: sid } : {}), reason, source: "state", note: "frontier budget cap reached" });
 	}
 	if (
 		CONFIG!.escalateAfterRequests > 0 &&
@@ -824,7 +829,8 @@ function routeTo(
 			throw new Error(`pi-auto-router: "${fullId}" and every configured fallback are gone from the catalog`);
 		}
 		const routed = model.provider + "/" + model.id;
-		log({ reason: request.reason, source: "fallback", routed, note: `model ${fullId} not in catalog` });
+		const sid = sessionId(ctx);
+		log({ ...(sid ? { sessionId: sid } : {}), reason: request.reason, source: "fallback", routed, note: `model ${fullId} not in catalog` });
 		console.warn(`pi-auto-router: model ${fullId} not in catalog; routing to ${routed}.`);
 	}
 	// Return the state unchanged so it survives continuations; Pi stores returned objects only.
@@ -858,7 +864,7 @@ export default function (pi: ExtensionAPI) {
 				// endless turn. Past the switch, sticky keeps the turn there.
 				const stickyFull = sticky.model.provider + "/" + sticky.model.id;
 				const answers = answersThisTurn(request.messages);
-				const { target, capped } = escalationTarget(stickyFull, answers, request.reason, request.state?.frontierCapNoted === true);
+				const { target, capped } = escalationTarget(stickyFull, answers, request.reason, request.state?.frontierCapNoted === true, sid);
 				// Record the cap once per turn so a capped marathon does not re-log it
 				// on every request; the fall-through itself is unchanged.
 				const cappedState = capped && request.state && !request.state.frontierCapNoted ? { ...request.state, frontierCapNoted: true } : request.state;

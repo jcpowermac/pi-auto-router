@@ -20,8 +20,6 @@ to the auditor. A high/max/xhigh selection wins over everything — it also
 suppresses the audit and research routes — so Ctrl+P always lands on the strong
 model (on a router with a `frontier` block, `max` lands on the frontier seat
 instead; see [Cost tier](#cost-tier)).
-- thinking level `high`/`max` (and `xhigh`, where providers use it) always forces an
-  escalation — Ctrl+P stays a manual escalation, even when the classifier is down
 
 Everything else is reliability plumbing so a classifier problem never breaks a turn:
 
@@ -228,7 +226,7 @@ Benchmark the classifier pairing yourself with [bench/bench-router.py](bench/ben
 `scripts/router-insights.py` reads `~/.pi/agent/auto-router.jsonl` and, when a
 `sessionId` is present on the lines (it is, on every line logged by this
 version), joins it to Pi's own session records in
-`~/.pi/agent/sessions/<project>/<id>.jsonl`. That join replaces a separate
+`~/.pi/agent/sessions/<project>/<timestamp>_<id>.jsonl`. That join replaces a separate
 OpenTelemetry span exporter: Pi already writes token and cache usage there, so
 the evaluation gets cache-hit ratios without another dependency tree or a
 `.pi/traces.jsonl` in your repos.
