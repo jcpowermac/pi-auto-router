@@ -26,14 +26,33 @@ physical model plus a thinking level.
 | new user message, `promoteLongAt` > 0, workhorse verdict with pComplex ≥ `promoteLongAt` | the strong model | predicted-long promotion: borderline-complex work is the shape that drags past `escalateAfterRequests`, so start it on the strong model up front; disabled by default (see [Fresh-turn promotion](#fresh-turn-promotion-promotelongat)) |
 | classifier unavailable | thinking-level map (`low`/`medium` → workhorse, `high`/`max`/`xhigh` → strong) | routing must never fail a turn |
 
-Selected level `high`/`max` (and `xhigh` for providers using it) always forces an
+Selected level `max` (and `xhigh` for providers using it) always forces an
 escalation — the strong model, or the frontier model for `max` when a `frontier`
-block is configured — Ctrl+P remains a deliberate escalation, and it suppresses
-the judgment and research routes too. The outcome is fixed, so the classifier
-is not even asked: without a `tags` block the escalated fresh turn short-circuits
-straight to the strong model with no classification call (a `manual high
-escalation` log note); with tags on, the same pass still runs so the
-guardrail tags are logged. That short-circuit is empirical: live inspection of
+block is configured — Ctrl+P at those levels remains a deliberate escalation, and
+it suppresses the judgment and research routes too. The outcome is fixed, so the
+classifier is not even asked: without a `tags` block the `max`/`xhigh` fresh turn
+short-circuits straight to the strong model with no classification call (a
+`manual max escalation` log note); with tags on, the same pass still runs so the
+guardrail tags are logged.
+
+Level `high` is **not** a bypass. It runs the classifier like any fresh turn and
+reaches the strong model only through the default branch: a `complex` verdict, a
+judgment verdict with `models.auditor` set, or a research verdict still wins, so
+`high` no longer suppresses the other routes. The tradeoff is that `:high` turns
+pay classifier latency again (0.5–3 s warm, 10–25 s cold) and classifier call
+volume rises now that only `max`/`xhigh` short-circuit — accepted by user
+decision on 2026-12-15.
+
+The short-circuit is empirical, and the numbers below are the record that
+motivated it:
+
+> **Addendum 2026-12-15.** From the first commit (2026-12-11) until 2026-12-15
+the short-circuit also covered `high`. It was narrowed to `max`/`xhigh` on
+2026-12-15 because a `:high` turn loses the audit and research routes with no
+verdict ever being asked. The audit below is kept as history, not as a
+description of the current rule.
+
+Live inspection of
 `~/.pi/agent/auto-router.jsonl` on the reference machine (2026-12-14) found 53 of
 72 classifier calls (74%) running at `thinkingLevel: high` (`escalated: true`) —
 the router still paid local prefill latency (0.5–3 s warm, 10–25 s cold) for a
@@ -214,7 +233,9 @@ rescue, which is ungated but counted:
    is already the sticky model is skipped.
 2. **Deliberate escalation** — on a fresh user message, thinking level `max`
    routes straight to the frontier and the turn stays there; the classifier is
-   not asked. `high` and `xhigh` keep the pre-frontier behavior (strong).
+   not asked. `xhigh` keeps the pre-frontier behavior (the strong model, no
+   classifier call); `high` classifies and reaches the strong model only as the
+   default branch.
 
 The third path is the **last-resort catalog rescue**: when every free tier has
 left the catalog, the degrade chain ends on the frontier. It is ungated — a
@@ -279,12 +300,12 @@ flowchart TD
     E -->|yes| REUSE["reuse the turn's stored model, no classification"]
     E -->|no| F{"frontier configured and level == max?"}
     F -->|yes| FR
-    F -->|no| SC{"level high/max/xhigh and no tags block?"}
+    F -->|no| SC{"level max/xhigh and no tags block?"}
     SC -->|"yes: short-circuit to strong, classifier not asked"| ST
     SC -->|no| G["classifyTurn"]
     G --> H{"verdict?"}
     H -->|"null: unreachable, timed out, aborted"| LVL["BY_LEVEL: low/medium to workhorse, high/max/xhigh to strong"]
-    H -->|"probabilities"| P["complex to strong; judgment to auditor when configured; research to researcher; else workhorse; a selected high/max/xhigh routes to strong and suppresses judgment and research"]
+    H -->|"probabilities"| P["complex to strong; judgment to auditor when configured; research to researcher; else workhorse; a selected max/xhigh routes to strong and suppresses judgment and research; a selected high defaults to strong"]
     P --> SS{"stickySession on, state.model set, pPivot < pivotThreshold, and not complex-on-workhorse?"}
     SS -->|"yes: keep the previous turn's model (prompt cache)"| KEEP["the kept model"]
     SS -->|no| PL{"promoteLongAt > 0 and a workhorse verdict in [promoteLongAt, threshold)?"}
@@ -360,7 +381,7 @@ stateDiagram-v2
         a direct request reads the workhorse and returns the state untouched
     end note
     note right of Fresh
-        stickySession keeps the previous turn's model when pPivot is below pivotThreshold; fresh high/max/xhigh turns without tags short-circuit with no classifier call
+        stickySession keeps the previous turn's model when pPivot is below pivotThreshold; fresh max/xhigh turns without tags short-circuit with no classifier call; a fresh high turn still classifies
     end note
 ```
 
@@ -679,12 +700,15 @@ shows borderline (0.4–0.6) probabilities piling up.
  *                                            web research + standard     -> researcher
  *                                            judgment/audit (when models.auditor
  *                                            is set) + not complex        -> auditor
- *                                            `complex` or high/max/xhigh level -> strong
+ *                                            `complex` or level `high`     -> strong
  *                                            `standard` otherwise        -> workhorse
  *                                          (level `max` with a configured frontier
  *                                           skips the classifier and goes frontier;
- *                                           any escalated level without guardrail
- *                                           tags skips it too — the outcome is fixed)
+ *                                           `max`/`xhigh` without guardrail tags
+ *                                           skip it too — the outcome is fixed.
+ *                                           `high` still classifies: it only sets
+ *                                           the default branch, so research/audit
+ *                                           and `complex` win as usual)
  *   follow-up on the same task         -> stickySession keeps the previous
  *                                        turn's model while the topic holds
  *   classifier unavailable            -> falls back to the thinking-level map
@@ -1260,7 +1284,8 @@ async function classifyTurn(request: RouterRequest): Promise<{ verdict: Verdict 
 async function classifyTurnVerdict(request: RouterRequest, prompt: string): Promise<{ verdict: Verdict | null; pivotAsked: boolean }> {
 	// stickySession: a follow-up prompt with a previous model to keep gets the
 	// pivot question answered in the same pass — no extra call. Escalated
-	// levels never reach this branch's pivot (the outcome is fixed anyway).
+	// levels never ask the pivot: `max`/`xhigh` short-circuit, and `high` must
+	// not be pinned to the previous turn's model.
 	const prevText =
 		CONFIG!.stickySession?.enabled === true &&
 		request.state?.model !== undefined &&
@@ -1619,13 +1644,16 @@ export default function (pi: ExtensionAPI) {
 				return routeTo(request, ctx, CONFIG.frontier.model, manualState);
 			}
 			// New user message: the decision model judges the work. A selected
-			// high/max/xhigh level counts as a deliberate escalation and overrides `standard`.
-			const escalated = ["high", "max", "xhigh"].includes(request.thinkingLevel);
+			// max/xhigh level counts as a deliberate escalation and overrides `standard`;
+			// `high` still classifies and merely defaults to the strong model.
+			const escalatedMax = ["max", "xhigh"].includes(request.thinkingLevel);
+			const escalatedHigh = request.thinkingLevel === "high";
+			const escalated = escalatedMax || escalatedHigh; // log field only
 			// Without guardrail tags the classifier cannot change this outcome — the
 			// escalated level forces the strong model and suppresses every other
 			// route — so it is not asked. With tags on, the same pass still runs so
 			// the configured guardrail tags are logged.
-			if (escalated && !CONFIG.tags) {
+			if (escalatedMax && !CONFIG.tags) {
 				const manualState: RouterState = { pComplex: null, pResearch: null, pJudgment: null, model: CONFIG.models.strong, source: "state" };
 				log({
 					...(sid ? { sessionId: sid } : {}),
@@ -1634,7 +1662,7 @@ export default function (pi: ExtensionAPI) {
 					routed: CONFIG.models.strong,
 					escalated: true,
 					promptChars: lastUserText(request.messages).length,
-					note: "manual high escalation",
+					note: `manual ${request.thinkingLevel} escalation`,
 				});
 				return routeTo(request, ctx, CONFIG.models.strong, manualState);
 			}
@@ -1647,7 +1675,7 @@ export default function (pi: ExtensionAPI) {
 				model = BY_LEVEL[request.thinkingLevel] ?? CONFIG.models.workhorse;
 				source = "fallback";
 			} else {
-				const complex = verdict.pComplex >= CONFIG.threshold || escalated;
+				const complex = verdict.pComplex >= CONFIG.threshold || escalatedMax;
 				// Precedence: complex > judgment > research > workhorse. Judgment and
 				// research both lose to complex; judgment beats research so an audit
 				// request does not land on the research model.
@@ -1658,7 +1686,7 @@ export default function (pi: ExtensionAPI) {
 					? CONFIG.models.auditor ?? CONFIG.models.workhorse
 					: research
 						? CONFIG.models.researcher
-						: complex
+						: complex || escalatedHigh
 							? CONFIG.models.strong
 							: CONFIG.models.workhorse;
 				source = "classifier";

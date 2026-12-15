@@ -8,11 +8,21 @@
 
 Status: all three verdicts are implemented on `feat/local-classifier-suite` —
 the provider, `stickySession` phase-locking, the `loopGate` symptom check, the
-`:high`/`:xhigh` short-circuit, `escalateAfterRequests: 25` in
+`:max`/`:xhigh` short-circuit, `escalateAfterRequests: 25` in
 `config.example.json`, `scripts/codemode-triage.mjs`, and
 `scripts/review-gate.mjs`. See
 [Implemented Architecture](#implemented-architecture-on-featlocal-classifier-suite)
 below.
+
+> **Addendum 2026-12-15 — the `:high` short-circuit was narrowed to `:max`/`:xhigh`.**
+> Everything above and below is the 2026-12-14 record and is kept as history.
+> `:high` now runs the classifier like any fresh turn: a `complex` verdict, a
+> judgment verdict with `models.auditor` set, or a web-research verdict still
+> wins, and the strong model is only the default when nothing else fires. That
+> restores the research/audit routes at `:high` and gives back most of the
+> 74% wasted-call saving on `:high` turns — classifier volume rises again and
+> `:high` pays 0.5-3 s warm prefill latency it did not pay before. Only
+> `:max`/`:xhigh` short-circuit now.
 
 ---
 
@@ -84,7 +94,9 @@ System One server) is registered through `pi.registerProvider()` under
 Pi's `jev-router.ts` pattern plus the OpenJev stuckness check, as shipped:
 
 1. **Skip `classifyTurn()` when `:high`, `:xhigh`, or `:max` is selected and no
-   `tags` block is on** (fixes the 74% wasted calls immediately).
+   `tags` block is on** (fixes the 74% wasted calls immediately). *Narrowed
+   2026-12-15 to `:max`/`:xhigh` only — see the addendum above; `:high`
+   classifies and defaults to strong.*
 2. **Keep the model sticky across turns** (`stickySession`): on a fresh,
    non-escalated turn the same classifier pass answers one `pivot` question
    (`same_task` vs `new_topic`), and `P(new_topic) < pivotThreshold` keeps the

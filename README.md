@@ -16,10 +16,15 @@ on macOS or [llama.cpp](https://llama.app) ≥ 0.6.0 on Linux, on your own machi
 Precedence between verdicts: demanding > audit > research. A prompt that is both
 demanding and an audit goes to your strong model; a prompt that is both an audit
 and research (e.g. "verify this research summary against current sources") goes
-to the auditor. A high/max/xhigh selection wins over everything — it also
-suppresses the audit and research routes — so Ctrl+P always lands on the strong
-model (on a router with a `frontier` block, `max` lands on the frontier seat
-instead; see [Cost tier](#cost-tier)).
+to the auditor. A `max`/`xhigh` selection wins over everything — it also
+suppresses the audit and research routes — so Ctrl+P at those levels always lands
+on the strong model and the classifier is not asked (unless a `tags` block needs
+its guardrail labels logged; on a router with a `frontier` block, `max` lands on
+the frontier seat instead; see [Cost tier](#cost-tier)). `high` is not a bypass:
+it runs the classifier and lands on the strong model only as the default, so a
+demanding, audit, or research verdict still wins. The cost is classifier latency
+on every `:high` turn (0.5–3 s warm), accepted on 2026-12-15 after the
+2026-12-14 audit found 74% of classifier calls were `:high` escalations.
 
 Everything else is reliability plumbing so a classifier problem never breaks a turn:
 
@@ -156,7 +161,7 @@ may fail once right after boot or idle — rerun before concluding the config is
 |---|---|---|
 | `provider` | *(required)* | provider under which the virtual model `auto` is listed |
 | `models.workhorse` | *(required)* | `provider/model-id` for ordinary work, compaction, and fallbacks |
-| `models.strong` | *(required)* | backend for `complex` and high/max escalations |
+| `models.strong` | *(required)* | backend for `complex` verdicts and `max`/`xhigh` escalations (`high` reaches it only as the classifier default) |
 | `models.researcher` | = workhorse | backend for non-complex web-research prompts |
 | `models.auditor` | *(unset)* | optional judgment/audit tier; when set, the classifier also asks a judgment question |
 | `classifier.url` | `http://127.0.0.1:8000/v1/systemone` | decision-model endpoint (System One protocol) |
@@ -245,7 +250,7 @@ python3 scripts/router-insights.py --self-check     # built-in asserts
 Four sections:
 
 1. **Routing & Short-Circuits** — fresh turns, counts/shares by `routed` model
-   and `source` (`classifier`, `state`, `fallback`), the `:high`/`:max`
+   and `source` (`classifier`, `state`, `fallback`), the `:max`/`:xhigh`
    short-circuits (classifier calls saved), and the pComplex/pResearch/pJudgment
    spreads (median, p90) with a borderline band (`0.4 ≤ p < 0.6`) — a large
    borderline share means re-benchmark the classifier.
