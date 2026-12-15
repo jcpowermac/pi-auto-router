@@ -7,7 +7,7 @@
 	"license": "Apache-2.0",
 	"scripts": {
 		"typecheck": "node scripts/check-types.mjs",
-		"test": "node bench/test-isSteering.mjs && node bench/test-classifyTurn.mjs && node bench/test-predictedLongModel.mjs && node bench/test-decide.mjs && node bench/test-riskGate.mjs && node bench/test-classifierProvider.mjs && node bench/test-codemodeTriage.mjs && node bench/test-reviewGate.mjs && python3 scripts/frontier-spend.py --self-check && python3 scripts/session-audit.py --self-check && python3 scripts/router-insights.py --self-check",
+		"test": "node bench/test-isSteering.mjs && node bench/test-classifyTurn.mjs && node bench/test-predictedLongModel.mjs && node bench/test-decide.mjs && node bench/test-riskGate.mjs && node bench/test-classifierProvider.mjs && node bench/test-codemodeTriage.mjs && node bench/test-reviewGate.mjs && python3 scripts/frontier-spend.py --self-check && python3 scripts/session-audit.py --self-check && python3 scripts/router-insights.py --self-check && uv run scripts/sync-models.py --self-check",
 		"check:doc": "python3 scripts/check-doc-sync.py"
 	}
 }
