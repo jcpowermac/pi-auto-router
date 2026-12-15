@@ -17,12 +17,15 @@
  *                                            web research + standard     -> researcher
  *                                            judgment/audit (when models.auditor
  *                                            is set) + not complex        -> auditor
- *                                            `complex` or high/max/xhigh level -> strong
+ *                                            `complex` or level `high`     -> strong
  *                                            `standard` otherwise        -> workhorse
  *                                          (level `max` with a configured frontier
  *                                           skips the classifier and goes frontier;
- *                                           any escalated level without guardrail
- *                                           tags skips it too — the outcome is fixed)
+ *                                           `max`/`xhigh` without guardrail tags
+ *                                           skip it too — the outcome is fixed.
+ *                                           `high` still classifies: it only sets
+ *                                           the default branch, so research/audit
+ *                                           and `complex` win as usual)
  *   follow-up on the same task         -> stickySession keeps the previous
  *                                        turn's model while the topic holds
  *   classifier unavailable            -> falls back to the thinking-level map
@@ -598,7 +601,8 @@ async function classifyTurn(request: RouterRequest): Promise<{ verdict: Verdict 
 async function classifyTurnVerdict(request: RouterRequest, prompt: string): Promise<{ verdict: Verdict | null; pivotAsked: boolean }> {
 	// stickySession: a follow-up prompt with a previous model to keep gets the
 	// pivot question answered in the same pass — no extra call. Escalated
-	// levels never reach this branch's pivot (the outcome is fixed anyway).
+	// levels never ask the pivot: `max`/`xhigh` short-circuit, and `high` must
+	// not be pinned to the previous turn's model.
 	const prevText =
 		CONFIG!.stickySession?.enabled === true &&
 		request.state?.model !== undefined &&
@@ -957,13 +961,16 @@ export default function (pi: ExtensionAPI) {
 				return routeTo(request, ctx, CONFIG.frontier.model, manualState);
 			}
 			// New user message: the decision model judges the work. A selected
-			// high/max/xhigh level counts as a deliberate escalation and overrides `standard`.
-			const escalated = ["high", "max", "xhigh"].includes(request.thinkingLevel);
+			// max/xhigh level counts as a deliberate escalation and overrides `standard`;
+			// `high` still classifies and merely defaults to the strong model.
+			const escalatedMax = ["max", "xhigh"].includes(request.thinkingLevel);
+			const escalatedHigh = request.thinkingLevel === "high";
+			const escalated = escalatedMax || escalatedHigh; // log field only
 			// Without guardrail tags the classifier cannot change this outcome — the
 			// escalated level forces the strong model and suppresses every other
 			// route — so it is not asked. With tags on, the same pass still runs so
 			// the configured guardrail tags are logged.
-			if (escalated && !CONFIG.tags) {
+			if (escalatedMax && !CONFIG.tags) {
 				const manualState: RouterState = { pComplex: null, pResearch: null, pJudgment: null, model: CONFIG.models.strong, source: "state" };
 				log({
 					...(sid ? { sessionId: sid } : {}),
@@ -972,7 +979,7 @@ export default function (pi: ExtensionAPI) {
 					routed: CONFIG.models.strong,
 					escalated: true,
 					promptChars: lastUserText(request.messages).length,
-					note: "manual high escalation",
+					note: `manual ${request.thinkingLevel} escalation`,
 				});
 				return routeTo(request, ctx, CONFIG.models.strong, manualState);
 			}
@@ -985,7 +992,7 @@ export default function (pi: ExtensionAPI) {
 				model = BY_LEVEL[request.thinkingLevel] ?? CONFIG.models.workhorse;
 				source = "fallback";
 			} else {
-				const complex = verdict.pComplex >= CONFIG.threshold || escalated;
+				const complex = verdict.pComplex >= CONFIG.threshold || escalatedMax;
 				// Precedence: complex > judgment > research > workhorse. Judgment and
 				// research both lose to complex; judgment beats research so an audit
 				// request does not land on the research model.
@@ -996,7 +1003,7 @@ export default function (pi: ExtensionAPI) {
 					? CONFIG.models.auditor ?? CONFIG.models.workhorse
 					: research
 						? CONFIG.models.researcher
-						: complex
+						: complex || escalatedHigh
 							? CONFIG.models.strong
 							: CONFIG.models.workhorse;
 				source = "classifier";

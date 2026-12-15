@@ -573,20 +573,22 @@ current = { calls: 0, body: complexBody };
 r = await routeVia(manualMax, [{ role: "user", content: "hard refactor" }], "low");
 eq("a complex verdict never selects the frontier", r.routed, "testprov/strong-m");
 
-// --- :high/:xhigh/:max classifier short-circuit ---
-// A selected high level is a deliberate escalation whose outcome is fixed, so
-// without tags the classifier is never asked — its verdict could not change it.
+// --- :max/:xhigh classifier short-circuit ---
+// A selected max/xhigh level is a deliberate escalation whose outcome is fixed,
+// so without tags the classifier is never asked — its verdict could not change it.
 current = { calls: 0, body: scenarios.fullThreeAnswers.body };
-r = await route([{ role: "user", content: "do this well" }], "high");
-eq("high short-circuits to the strong model", r.routed, "testprov/strong-m");
-eq("high short-circuit makes no classifier call", current.calls, 0);
-eq("high short-circuit state is the manual escalation", r.source, "state");
+r = await route([{ role: "user", content: "do this well" }], "max");
+eq("max short-circuits to the strong model", r.routed, "testprov/strong-m");
+eq("max short-circuit makes no classifier call", current.calls, 0);
+eq("max short-circuit state is the manual escalation", r.source, "state");
 current = { calls: 0, body: scenarios.fullThreeAnswers.body };
 r = await route([{ role: "user", content: "do this well" }], "xhigh");
 eq("xhigh short-circuits to the strong model", r.routed, "testprov/strong-m");
 eq("xhigh short-circuit makes no classifier call", current.calls, 0);
 eq("xhigh short-circuit state is the manual escalation", r.source, "state");
 // With tags enabled the same pass still runs, so guardrail tags stay logged.
+// `high` is not short-circuited either way: it classifies and lands on strong
+// unless judgment/research wins, so tags only add logging at this level.
 current = { calls: 0, body: taggedBody };
 r = await routeVia(tagged, [{ role: "user", content: "small fix" }], "high");
 eq("high with tags still classifies for the tags", current.calls, 1);
@@ -746,9 +748,39 @@ eq("a missing pivot answer routes by the verdict", sr.model.provider + "/" + sr.
 
 // An escalated level ignores stickySession (short-circuit, no classifier call).
 current = { calls: 0, body: pivotBody(0.1, 0.1) };
-sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m"), "high"), { modelRegistry: registry });
+sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m"), "max"), { modelRegistry: registry });
 eq("an escalated level ignores stickySession", sr.model.provider + "/" + sr.model.id, "testprov/strong-m");
 eq("escalated level with stickySession makes no call", current.calls, 0);
+
+// --- `high` classifies: it only sets the default branch ---
+current = { calls: 0, body: scenarios.plainAnswer.body };
+r = await route([{ role: "user", content: "high plain" }], "high");
+eq("high on a plain verdict defaults to strong", r.routed, "testprov/strong-m");
+eq("high on a plain verdict pays one classifier call", current.calls, 1);
+
+current = { calls: 0, body: scenarios.researchAnswer.body };
+r = await route([{ role: "user", content: "high research" }], "high");
+eq("high still yields to a research verdict", r.routed, "testprov/researcher-m");
+
+current = { calls: 0, body: scenarios.fullThreeAnswers.body };
+r = await route([{ role: "user", content: "high judgment" }], "high");
+eq("high still yields to a judgment verdict", r.routed, "testprov/auditor-m");
+
+current = { calls: 0, body: complexBody };
+r = await route([{ role: "user", content: "high complex" }], "high");
+eq("high on a complex verdict stays strong", r.routed, "testprov/strong-m");
+
+// `high` never keeps the previous turn's model: no pivot question, no sticky keep.
+current = { calls: 0, body: scenarios.plainAnswer.body };
+sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/workhorse-m"), "high"), { modelRegistry: registry });
+eq("high does not keep a sticky workhorse", sr.model.provider + "/" + sr.model.id, "testprov/strong-m");
+eq("high asks no pivot question", current.sent.questions.pivot === undefined, true);
+
+// max still short-circuits: a research verdict cannot pull it off strong.
+current = { calls: 0, body: scenarios.researchAnswer.body };
+r = await route([{ role: "user", content: "max research" }], "max");
+eq("max ignores a research verdict", r.routed, "testprov/strong-m");
+eq("max with a research verdict makes no call", current.calls, 0);
 
 // Back-compat: without the block the previous model is ignored on fresh turns.
 current = { calls: 0, body: pivotBody(0.1, 0.1) };
@@ -843,7 +875,7 @@ eq("a missing pivot answer logs pPivot null and stickyKept false", missingPivotE
 
 // An escalated level short-circuits before classifyTurn: no pivot question, no latency.
 current = { calls: 0, body: pivotBody(0.1, 0.1) };
-sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m"), "high"), { modelRegistry: registry });
+sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m"), "max"), { modelRegistry: registry });
 const shortCircuitEntry = await waitForLogEntry("log-cfg-sticky.jsonl", (e) => e?.routed === "testprov/strong-m" && e?.escalated === true && e?.stickyKept === undefined);
 eq("an escalated level omits pPivot and stickyKept", shortCircuitEntry !== null && !("pPivot" in shortCircuitEntry), true);
 eq("an escalated level omits latencyMs (no classifier attempt)", !("latencyMs" in (shortCircuitEntry ?? {})), true);
