@@ -15,7 +15,7 @@
 		"assumedCostPerRequestUsd": 2
 	},
 	"classifier": {
-		"$comment": "Any Jev-like /v1/systemone server — oMLX, llama.cpp, vLLM, or a remote gateway. provider is the Pi provider id the classifier registers under (extensions/classifier-provider.ts); keep it distinct from your chat providers. key is only needed when your classifier server requires auth. enabled: false unregisters the provider.",
+		"$comment": "Any Jev-like /v1/systemone server — oMLX, llama.cpp, vLLM, or a remote gateway. provider is the Pi provider id the classifier registers under (extensions/classifier-provider.ts); keep it distinct from your chat providers. key is only needed when your classifier server requires auth. enabled: false unregisters the provider. logCalls: false stops the one metadata-only event: classify line per call in logFile (default true).",
 		"provider": "jev",
 		"enabled": true,
 		"url": "http://127.0.0.1:8000/v1/systemone",
@@ -23,7 +23,8 @@
 		"key": "",
 		"timeoutMs": 30000,
 		"retries": 1,
-		"contextWindow": 32768
+		"contextWindow": 32768,
+		"logCalls": true
 	},
 	"threshold": 0.5,
 	"riskGate": {
@@ -41,12 +42,13 @@
 		"list": ["touches_auth", "touches_database", "touches_deploy", "security_sensitive", "docs_only"]
 	},
 	"loopGate": {
-		"$comment": "Optional mid-turn loop check (see doc/design.md). After afterRequests answers in one turn — or afterErrors failed tool results, whichever comes first — the classifier sees a short turn trace and answers one question: progressing or looping. P(looping) >= threshold escalates the turn to the strong model; anything else (including a classifier outage) keeps the sticky model. A verdict buys cooldownRequests answers before the next check. Runs only when the sticky model is not already strong/auditor/frontier. Delete the block or set enabled false for today's behavior.",
+		"$comment": "Optional mid-turn loop check (see doc/design.md). After afterRequests answers in one turn — or afterErrors failed tool results, whichever comes first — the classifier sees a short turn trace and answers one question: progressing or looping. P(looping) >= threshold escalates the turn to the strong model; anything else (including a classifier outage) keeps the sticky model. A verdict buys cooldownRequests answers before the next check. identicalErrorLimit: that many consecutive identical failed calls to one tool (same name and arguments) escalate immediately, in 0 ms with no classifier call; 0 disables. Every check is logged as event:loop_check. Runs only when the sticky model is not already strong/auditor/frontier. Delete the block or set enabled false for today's behavior.",
 		"enabled": true,
 		"afterRequests": 12,
 		"afterErrors": 2,
 		"threshold": 0.7,
-		"cooldownRequests": 6
+		"cooldownRequests": 6,
+		"identicalErrorLimit": 2
 	},
 	"stickySession": {
 		"$comment": "Optional session stickiness (see doc/design.md). On a non-escalated fresh turn with a previous model in state, the same classifier pass also answers a topic-pivot question. P(new_topic) < pivotThreshold means the prompt continues the previous task, so the previous turn's model is kept (preserving its prompt cache) — unless the verdict is complex and the kept model is the workhorse. Delete the block or set enabled false for today's behavior.",

@@ -300,6 +300,15 @@ const waitForLogNote = async (logName, prefix) => {
 	}
 	return null;
 };
+// Poll the decision log until one entry matches a predicate (log writes are fire-and-forget).
+const waitForLogEntry = async (logName, predicate) => {
+	for (let i = 0; i < 100; i++) {
+		const hit = (await readLogLines(logName)).find(predicate);
+		if (hit) return hit;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	return null;
+};
 
 // Defaults (50/300/2): the frontier rung is a marathon backstop, so 20 answers
 // still escalate only as far as the strong rung, and 50 reaches the frontier.
@@ -739,6 +748,205 @@ eq("escalated level with stickySession makes no call", current.calls, 0);
 current = { calls: 0, body: pivotBody(0.1, 0.1) };
 let br = await registered.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m")), { modelRegistry: registry });
 eq("no stickySession block routes by the verdict alone", br.model.provider + "/" + br.model.id, "testprov/workhorse-m");
+
+// --- Task 1: sessionId correlation on router logs ---
+const sidCtx = { modelRegistry: registry, sessionManager: { getSessionId: () => "sess-abc" } };
+const sidRouter = await loadExtension("cfg-sid", {});
+current = { calls: 0, body: scenarios.plainAnswer.body };
+let sidr = await sidRouter.route(request([{ role: "user", content: "fresh sid one" }], "low"), sidCtx);
+eq("fresh turn routes with a session id ctx", sidr.model.provider + "/" + sidr.model.id, "testprov/workhorse-m");
+const sidEntry = await waitForLogEntry("log-cfg-sid.jsonl", (e) => e?.promptChars === "fresh sid one".length && e?.sessionId === "sess-abc");
+eq("fresh-turn log carries sessionId", sidEntry?.sessionId, "sess-abc");
+eq("fresh-turn log carries numeric latencyMs", typeof sidEntry?.latencyMs, "number");
+
+// No sessionManager (existing mock ctx shapes keep working): the field is omitted, never empty.
+current = { calls: 0, body: scenarios.plainAnswer.body };
+sidr = await sidRouter.route(request([{ role: "user", content: "fresh sid two" }], "low"), { modelRegistry: registry });
+const noSidEntry = await waitForLogEntry("log-cfg-sid.jsonl", (e) => e?.promptChars === "fresh sid two".length && !("sessionId" in e));
+eq("no sessionManager omits sessionId", noSidEntry !== null, true);
+eq("no sessionManager still logs latencyMs", typeof noSidEntry?.latencyMs, "number");
+
+// An empty session id is treated as absent.
+current = { calls: 0, body: scenarios.plainAnswer.body };
+sidr = await sidRouter.route(request([{ role: "user", content: "fresh sid three" }], "low"), { modelRegistry: registry, sessionManager: { getSessionId: () => "" } });
+const emptySidEntry = await waitForLogEntry("log-cfg-sid.jsonl", (e) => e?.promptChars === "fresh sid three".length && !("sessionId" in e));
+eq("empty session id omits sessionId", emptySidEntry !== null, true);
+
+// --- Task 1: loop_check telemetry on EVERY loopGate check (keep/escalate/error) ---
+current = { calls: 0, body: { answers: { progress: { type: "choice", choice: "progressing", probabilities: { progressing: 0.9, looping: 0.1 }, confidence: 0.9 } } } };
+lr = await loopGateExt.route(loopRequest(loopTurn(6), loopState), sidCtx);
+eq("a keep verdict stays sticky", lr.model.provider + "/" + lr.model.id, "testprov/workhorse-m");
+const keepCheck = await waitForLogEntry("log-cfg-loop.jsonl", (e) => e?.event === "loop_check" && e?.sessionId === "sess-abc");
+eq("loop_check logged on keep", keepCheck !== null, true);
+eq("loop_check decision keep", keepCheck?.decision, "keep");
+eq("loop_check carries stickyModel", keepCheck?.stickyModel, "testprov/workhorse-m");
+eq("loop_check carries pLooping", keepCheck?.pLooping, 0.1);
+eq("loop_check carries answers", keepCheck?.answers, 6);
+eq("loop_check carries toolErrors", keepCheck?.toolErrors, 0);
+eq("loop_check carries numeric latencyMs", typeof keepCheck?.latencyMs, "number");
+eq("loop_check has no routed field", !("routed" in (keepCheck ?? {})), true);
+
+current = { calls: 0, body: loopBody };
+lr = await loopGateExt.route(loopRequest(loopTurn(6), loopState), sidCtx);
+eq("an escalate verdict routes to strong", lr.model.provider + "/" + lr.model.id, "testprov/strong-m");
+const escCheck = await waitForLogEntry("log-cfg-loop.jsonl", (e) => e?.event === "loop_check" && e?.sessionId === "sess-abc" && e?.decision === "escalate");
+eq("loop_check logged on escalate", escCheck !== null, true);
+eq("loop_check escalate pLooping", escCheck?.pLooping, 0.95);
+eq("loop_check escalate has no routed field", !("routed" in (escCheck ?? {})), true);
+const escLine = await waitForLogEntry("log-cfg-loop.jsonl", (e) => e?.routed === "testprov/strong-m" && e?.sessionId === "sess-abc" && String(e?.note ?? "").startsWith("loopGate escalated"));
+eq("loopGate escalation line carries answers", escLine?.answers, 6);
+eq("loopGate escalation line carries toolErrors", escLine?.toolErrors, 0);
+eq
+current = { calls: 0, error: new Error("connection refused") };
+lr = await loopGateExt.route(loopRequest(loopTurn(6), loopState), sidCtx);
+eq("an error verdict fails open to sticky", lr.model.provider + "/" + lr.model.id, "testprov/workhorse-m");
+const errCheck = await waitForLogEntry("log-cfg-loop.jsonl", (e) => e?.event === "loop_check" && e?.sessionId === "sess-abc" && e?.decision === "error");
+eq("loop_check logged on error", errCheck !== null, true);
+eq("loop_check error pLooping is null", errCheck?.pLooping, null);
+eq("loop_check error answers", errCheck?.answers, 6);
+eq("loop_check error toolErrors", errCheck?.toolErrors, 0);
+eq("loop_check error carries numeric latencyMs", typeof errCheck?.latencyMs, "number");
+
+// Deterministic turn-length escalation lines carry answers/toolErrors too.
+current = { calls: 0, body: loopBody };
+lr = await loopGateExt.route(loopRequest(loopTurn(12), loopState), { modelRegistry: registry });
+eq("a 12-answer turn escalates deterministically", lr.model.provider + "/" + lr.model.id, "testprov/strong-m");
+const detLine = await waitForLogEntry("log-cfg-loop.jsonl", (e) => String(e?.note ?? "").startsWith("turn hit 12 requests"));
+eq("deterministic escalation line carries answers", detLine?.answers, 12);
+eq("deterministic escalation line carries toolErrors", detLine?.toolErrors, 0);
+eq("deterministic escalation makes no loop call", current.calls, 0);
+
+// --- Task 1: numeric pPivot and boolean stickyKept on fresh-turn lines ---
+current = { calls: 0, body: pivotBody(0.1, 0.1) };
+sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m")), { modelRegistry: registry });
+const keptEntry = await waitForLogEntry("log-cfg-sticky.jsonl", (e) => e?.stickyKept === true && e?.pPivot === 0.1);
+eq("a kept follow-up logs stickyKept true", keptEntry?.stickyKept, true);
+eq("a kept follow-up logs numeric pPivot", keptEntry?.pPivot, 0.1);
+eq("a kept follow-up logs numeric latencyMs", typeof keptEntry?.latencyMs, "number");
+
+current = { calls: 0, body: pivotBody(0.1, 0.9) };
+sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m")), { modelRegistry: registry });
+const pivotedEntry = await waitForLogEntry("log-cfg-sticky.jsonl", (e) => e?.stickyKept === false && e?.pPivot === 0.9);
+eq("a pivoted follow-up logs stickyKept false", pivotedEntry?.stickyKept, false);
+eq("a pivoted follow-up logs numeric pPivot", pivotedEntry?.pPivot, 0.9);
+
+// A missing pivot answer (classifier still up) logs pPivot null and stickyKept false.
+current = { calls: 0, body: scenarios.plainAnswer.body };
+sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m")), { modelRegistry: registry });
+const missingPivotEntry = await waitForLogEntry("log-cfg-sticky.jsonl", (e) => e?.stickyKept === false && e?.pPivot === null);
+eq("a missing pivot answer logs pPivot null and stickyKept false", missingPivotEntry !== null, true);
+
+// An escalated level short-circuits before classifyTurn: no pivot question, no latency.
+current = { calls: 0, body: pivotBody(0.1, 0.1) };
+sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m"), "high"), { modelRegistry: registry });
+const shortCircuitEntry = await waitForLogEntry("log-cfg-sticky.jsonl", (e) => e?.routed === "testprov/strong-m" && e?.escalated === true && e?.stickyKept === undefined);
+eq("an escalated level omits pPivot and stickyKept", shortCircuitEntry !== null && !("pPivot" in shortCircuitEntry), true);
+eq("an escalated level omits latencyMs (no classifier attempt)", !("latencyMs" in (shortCircuitEntry ?? {})), true);
+
+// A fresh turn without stickySession omits pPivot/stickyKept but keeps latencyMs.
+current = { calls: 0, body: scenarios.plainAnswer.body };
+r = await route();
+const plainFreshEntry = await waitForLogEntry("log.jsonl", (e) => e?.promptChars === "judge this".length && e?.stickyKept === undefined);
+eq("a plain fresh turn omits pPivot and stickyKept", plainFreshEntry !== null && !("pPivot" in plainFreshEntry), true);
+eq("a plain fresh turn logs numeric latencyMs", typeof plainFreshEntry?.latencyMs, "number");
+
+// --- Task 2: stateless identical-failed-tool-call escalation ---
+const IDENT_GATE = { enabled: true, afterRequests: 5, afterErrors: 2, threshold: 0.7, cooldownRequests: 3 };
+const identExt = await loadExtension("cfg-ident", { loopGate: IDENT_GATE }); // identicalErrorLimit defaults to 2
+const call = (id, args) => ({ type: "toolCall", id, name: "bash", arguments: args });
+const toolMsg = (id, isError, content = "boom") => ({ role: "toolResult", toolCallId: id, toolName: "bash", content, isError });
+const keepLoopBody = { answers: { progress: { type: "choice", choice: "progressing", probabilities: { progressing: 0.9, looping: 0.1 }, confidence: 0.9 } } };
+// Two consecutive identical failed bash calls — same arguments, different key order.
+const identTurn = [
+	{ role: "user", content: "run the tests" },
+	{ role: "assistant", content: [call("call_1", { command: "npm test", cwd: "/tmp" })] },
+	toolMsg("call_1", true),
+	{ role: "assistant", content: [call("call_2", { cwd: "/tmp", command: "npm test" })] },
+	toolMsg("call_2", true),
+];
+current = { calls: 0, body: keepLoopBody };
+let ir = await identExt.route(loopRequest(identTurn, loopState), { modelRegistry: registry });
+eq("two identical failed calls escalate to strong", ir.model.provider + "/" + ir.model.id, "testprov/strong-m");
+eq("identical escalation makes zero classifier calls", current.calls, 0);
+eq("identical escalation updates state.model", ir.state.model, "testprov/strong-m");
+const identEntry = await waitForLogEntry("log-cfg-ident.jsonl", (e) => e?.event === "identical_error_escalation");
+eq("identical_error_escalation logged", identEntry !== null, true);
+eq("identical escalation logs the tool name", identEntry?.toolName, "bash");
+eq("identical escalation logs the repeat count", identEntry?.repeatCount, 2);
+eq("identical escalation logs answers", identEntry?.answers, 2);
+eq("identical escalation logs toolErrors", identEntry?.toolErrors, 2);
+eq("identical escalation logs the target", identEntry?.routed, "testprov/strong-m");
+eq("identical escalation logs source state", identEntry?.source, "state");
+eq("identical escalation logs a note", typeof identEntry?.note, "string");
+
+// Different arguments to the same tool do not trigger it; the loop check runs as before.
+const identDiffExt = await loadExtension("cfg-identdiff", { loopGate: IDENT_GATE });
+const diffTurn = [
+	{ role: "user", content: "run the tests" },
+	{ role: "assistant", content: [call("call_1", { command: "npm test" })] },
+	toolMsg("call_1", true),
+	{ role: "assistant", content: [call("call_2", { command: "npm run build" })] },
+	toolMsg("call_2", true),
+];
+current = { calls: 0, body: keepLoopBody };
+ir = await identDiffExt.route(loopRequest(diffTurn, loopState), { modelRegistry: registry });
+eq("different arguments do not trigger identical escalation", ir.model.provider + "/" + ir.model.id, "testprov/workhorse-m");
+eq("different arguments fall through to the loop check", current.calls, 1);
+eq("no identical event for different arguments", (await readLogLines("log-cfg-identdiff.jsonl")).some((e) => e?.event === "identical_error_escalation"), false);
+
+// Parallel calls in one turn are tracked per toolCallId: call_2's success must not wipe call_1's failure.
+const parallelTurn = [
+	{ role: "user", content: "run" },
+	{ role: "assistant", content: [call("call_1", { command: "x" }), call("call_2", { command: "y" })] },
+	toolMsg("call_1", true),
+	toolMsg("call_2", false, "ok"),
+	{ role: "assistant", content: [call("call_3", { command: "x" })] },
+	toolMsg("call_3", true),
+];
+current = { calls: 0, body: keepLoopBody };
+ir = await identExt.route(loopRequest(parallelTurn, loopState), { modelRegistry: registry });
+eq("parallel calls track per-signature and escalate", ir.model.provider + "/" + ir.model.id, "testprov/strong-m");
+eq("parallel escalation makes zero classifier calls", current.calls, 0);
+// The parallel turn's escalation event is the second identical_error_escalation
+// line in this log (both scenarios log the same field values, so count them).
+let parallelEntries = [];
+for (let i = 0; i < 100; i++) {
+	parallelEntries = (await readLogLines("log-cfg-ident.jsonl")).filter((e) => e?.event === "identical_error_escalation");
+	if (parallelEntries.length >= 2) break;
+	await new Promise((resolve) => setTimeout(resolve, 20));
+}
+eq("parallel escalation logged a second event", parallelEntries.length, 2);
+eq("parallel escalation repeatCount", parallelEntries[1]?.repeatCount, 2);
+eq("parallel escalation toolErrors", parallelEntries[1]?.toolErrors, 2);
+eq("parallel escalation answers", parallelEntries[1]?.answers, 2);
+
+// A succeeding retry of the same signature resets its consecutive count.
+const identResetExt = await loadExtension("cfg-identreset", { loopGate: IDENT_GATE });
+const resetTurn = [
+	{ role: "user", content: "run" },
+	{ role: "assistant", content: [call("call_1", { command: "z" })] }, toolMsg("call_1", true),
+	{ role: "assistant", content: [call("call_2", { command: "z" })] }, toolMsg("call_2", false, "ok"),
+	{ role: "assistant", content: [call("call_3", { command: "z" })] }, toolMsg("call_3", true),
+];
+current = { calls: 0, body: keepLoopBody };
+ir = await identResetExt.route(loopRequest(resetTurn, loopState), { modelRegistry: registry });
+eq("an intervening success resets the count", ir.model.provider + "/" + ir.model.id, "testprov/workhorse-m");
+eq("the reset scenario falls through to the loop check", current.calls, 1);
+eq("no identical event after a success reset", (await readLogLines("log-cfg-identreset.jsonl")).some((e) => e?.event === "identical_error_escalation"), false);
+
+// identicalErrorLimit: 0 disables the rung; the loop check runs as before.
+const identOffExt = await loadExtension("cfg-identoff", { loopGate: { ...IDENT_GATE, identicalErrorLimit: 0 } });
+current = { calls: 0, body: keepLoopBody };
+ir = await identOffExt.route(loopRequest(identTurn, loopState), { modelRegistry: registry });
+eq("identicalErrorLimit 0 disables the escalation", ir.model.provider + "/" + ir.model.id, "testprov/workhorse-m");
+eq("limit 0 falls through to the loop check", current.calls, 1);
+eq("limit 0 logs no identical event", (await readLogLines("log-cfg-identoff.jsonl")).some((e) => e?.event === "identical_error_escalation"), false);
+
+// No loopGate block at all: today's behavior, no identical rung.
+current = { calls: 0, body: loopBody };
+ir = await registered.route(loopRequest(identTurn, loopState), { modelRegistry: registry });
+eq("no loopGate block disables identical escalation", ir.model.provider + "/" + ir.model.id, "testprov/workhorse-m");
+eq("no loopGate block makes no classifier call", current.calls, 0);
 
 clearTimeout(timeline);
 rmSync(FAKE_HOME, { recursive: true, force: true });

@@ -627,6 +627,7 @@ shows borderline (0.4–0.6) probabilities piling up.
 import { appendFile, mkdir } from "node:fs/promises";
 import { readFileSync as readSync } from "node:fs";
 import { dirname } from "node:path";
+import { performance } from "node:perf_hooks";
 import * as os from "node:os";
 import type { ClassifierApi, ClassifierModel, ClassifierQuestion, Message } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ModelRoute, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
@@ -686,6 +687,10 @@ interface Config {
 		threshold: number;
 		/** Minimum additional answers before re-checking after a verdict. */
 		cooldownRequests: number;
+		/** Consecutive identical failed calls to one tool (same name and
+		 * arguments) that escalate immediately, with no classifier call.
+		 * Integer >= 0; 0 disables. */
+		identicalErrorLimit: number;
 	};
 	/** Optional session stickiness: keep the previous turn's model for
 	 * follow-up prompts on the same task. Absent = today's behavior. */
@@ -811,6 +816,7 @@ function loadConfig(): Config | null {
 				afterErrors: numberOr(loopGateObject.afterErrors, 2, 0, 100),
 				threshold: numberOr(loopGateObject.threshold, 0.7, 0, 1),
 				cooldownRequests: numberOr(loopGateObject.cooldownRequests, 6, 0, 100),
+				identicalErrorLimit: Math.floor(numberOr(loopGateObject.identicalErrorLimit, 2, 0, 100)),
 			}
 			: undefined;
 	if (loopGateValue !== undefined && !loopGate && loopGateObject.enabled !== false) {
@@ -958,6 +964,58 @@ function toolErrorsThisTurn(messages: readonly Message[]): number {
 		if (message.role === "toolResult" && message.isError === true) count++;
 	}
 	return count;
+}
+
+/** The current Pi session id, so decision-log lines join to the native
+ * session records in ~/.pi/agent/sessions/*. Omitted when absent so mock
+ * context objects in tests keep working unchanged. */
+function sessionId(ctx: ExtensionContext): string | undefined {
+	const sid = ctx?.sessionManager?.getSessionId?.();
+	return typeof sid === "string" && sid ? sid : undefined;
+}
+
+/** Canonical JSON with recursively sorted object keys, so {a:1,b:2} and
+ * {b:2,a:1} produce one signature. */
+function stableStringify(value: unknown): string {
+	if (Array.isArray(value)) return "[" + value.map(stableStringify).join(",") + "]";
+	if (value !== null && typeof value === "object") {
+		return "{" + Object.keys(value as Record<string, unknown>).sort()
+			.map((key) => JSON.stringify(key) + ":" + stableStringify((value as Record<string, unknown>)[key]))
+			.join(",") + "}";
+	}
+	return JSON.stringify(value) ?? "null";
+}
+
+/** Consecutive identical failed calls to one tool since the last user message
+ * — same toolName and the same (key-order-insensitive) arguments, joined via
+ * toolCall.id -> toolResult.toolCallId so parallel calls in one turn are
+ * tracked per-signature instead of overwriting a scalar. A non-error result
+ * for a signature resets its count. Null below minRepeats (0 disables). */
+function repeatedFailedToolCall(messages: readonly Message[], minRepeats: number): { toolName: string; count: number } | null {
+	if (minRepeats <= 0) return null;
+	const calls = new Map<string, { name: string; sig: string }>();
+	const counts = new Map<string, { name: string; count: number }>();
+	for (let i = lastUserIndex(messages) + 1; i < messages.length; i++) {
+		const message = messages[i];
+		if (message.role === "assistant" && Array.isArray(message.content)) {
+			for (const block of message.content) {
+				if (block.type === "toolCall") calls.set(block.id, { name: block.name, sig: block.name + ":" + stableStringify(block.arguments) });
+			}
+		} else if (message.role === "toolResult") {
+			// Synthetic test fixtures may carry only toolName; real results carry toolCallId.
+			const call = calls.get(message.toolCallId || message.toolName);
+			if (!call) continue;
+			if (message.isError === true) {
+				const entry = counts.get(call.sig) ?? { name: call.name, count: 0 };
+				entry.count++;
+				if (entry.count >= minRepeats) return { toolName: entry.name, count: entry.count };
+				counts.set(call.sig, entry);
+			} else {
+				counts.delete(call.sig);
+			}
+		}
+	}
+	return null;
 }
 
 /** A compact trace of the last few messages this turn, for the loop check. */
@@ -1124,12 +1182,20 @@ function verdictFrom(answers: unknown): Verdict | null {
 	};
 }
 
-/** Classify the new user message. Null when unavailable. Registry-first: a
+/** Classify the new user message. Null verdict when unavailable, plus the
+ * latency of the attempt (null when the prompt was empty and nothing ran) —
+ * the fresh-turn log line is the calibration record. Registry-first: a
  * classifier registered as a provider answers through models.classify();
  * otherwise the router posts to classifier.url directly. */
-async function classifyTurn(request: RouterRequest, ctx: ExtensionContext): Promise<Verdict | null> {
+async function classifyTurn(request: RouterRequest, ctx: ExtensionContext): Promise<{ verdict: Verdict | null; latencyMs: number | null }> {
 	const prompt = lastUserText(request.messages).slice(0, 16_000);
-	if (!prompt) return null;
+	if (!prompt) return { verdict: null, latencyMs: null };
+	const t0 = performance.now();
+	const verdict = await classifyTurnVerdict(request, ctx, prompt);
+	return { verdict, latencyMs: Math.round(performance.now() - t0) };
+}
+
+async function classifyTurnVerdict(request: RouterRequest, ctx: ExtensionContext, prompt: string): Promise<Verdict | null> {
 	// stickySession: a follow-up prompt with a previous model to keep gets the
 	// pivot question answered in the same pass — no extra call. Escalated
 	// levels never reach this branch's pivot (the outcome is fixed anyway).
@@ -1179,9 +1245,16 @@ async function classifyTurn(request: RouterRequest, ctx: ExtensionContext): Prom
 }
 
 /** One loopGate check: is this turn progressing or looping? Null when the
- * classifier cannot say. Single attempt with a 5 s cap, no retry — never
- * stall a continuation loop when the classifier is down. */
-async function classifyLoop(trace: string, signal: AbortSignal | undefined, ctx: ExtensionContext): Promise<number | null> {
+ * classifier cannot say, plus the latency for the loop_check log line.
+ * Single attempt with a 5 s cap, no retry — never stall a continuation loop
+ * when the classifier is down. */
+async function classifyLoop(trace: string, signal: AbortSignal | undefined, ctx: ExtensionContext): Promise<{ pLooping: number | null; latencyMs: number }> {
+	const t0 = performance.now();
+	const pLooping = await classifyLoopVerdict(trace, signal, ctx);
+	return { pLooping, latencyMs: Math.round(performance.now() - t0) };
+}
+
+async function classifyLoopVerdict(trace: string, signal: AbortSignal | undefined, _ctx: ExtensionContext): Promise<number | null> {
 	if (!trace) return null;
 	const questions: Record<string, ClassifierQuestion> = {
 		progress: {
@@ -1362,6 +1435,7 @@ export default function (pi: ExtensionAPI) {
 		contextWindow: CONFIG.contextWindow,
 		maxTokens: CONFIG.maxTokens,
 		route: async function (request, ctx) {
+			const sid = sessionId(ctx);
 			if (request.reason === "direct") return routeTo(request, ctx, CONFIG.models.workhorse);
 			const sticky = request.failed ?? request.previous;
 			if (request.reason !== "user" && sticky) {
@@ -1378,9 +1452,12 @@ export default function (pi: ExtensionAPI) {
 				if (target) {
 					const threshold = CONFIG.frontier && target === CONFIG.frontier.model ? CONFIG.frontier.afterRequests : CONFIG.escalateAfterRequests;
 					log({
+						...(sid ? { sessionId: sid } : {}),
 						reason: request.reason,
 						source: "state",
 						routed: target,
+						answers,
+						toolErrors: toolErrorsThisTurn(request.messages),
 						note: `turn hit ${answers} requests on ${stickyFull}; escalating to ${target} (threshold ${threshold})`,
 					});
 					// Carry the switch into state: a steering message after the flip
@@ -1393,21 +1470,73 @@ export default function (pi: ExtensionAPI) {
 				// bounded classifier check escalates it to the strong model; a missing
 				// or "progressing" verdict fails open to the sticky model.
 				const loopGate = CONFIG!.loopGate;
+				const errors = toolErrorsThisTurn(request.messages);
+				// Identical failed tool calls are a deterministic loop: the model already
+				// retried the exact same call and got the exact same error, so escalate
+				// now — 0 ms, no classifier call — before the bounded loop check.
+				const identical =
+					loopGate &&
+					loopGate.identicalErrorLimit > 0 &&
+					stickyFull !== CONFIG!.models.strong &&
+					stickyFull !== CONFIG!.frontier?.model &&
+					stickyFull !== CONFIG!.models.auditor
+					? repeatedFailedToolCall(request.messages, loopGate.identicalErrorLimit)
+					: null;
+				if (identical) {
+					const match = identical;
+					log({
+						...(sid ? { sessionId: sid } : {}),
+						reason: request.reason,
+						source: "state",
+						routed: CONFIG!.models.strong,
+						event: "identical_error_escalation",
+						toolName: match.toolName,
+						repeatCount: match.count,
+						answers,
+						toolErrors: errors,
+						note: `${match.count} identical failed ${match.toolName} calls; escalating to ${CONFIG!.models.strong}`,
+					});
+					const identicalState: RouterState = request.state
+						? { ...request.state, model: CONFIG!.models.strong }
+						: { pComplex: null, pResearch: null, pJudgment: null, model: CONFIG!.models.strong, source: "state" };
+					return routeTo(request, ctx, CONFIG!.models.strong, identicalState, sticky.thinkingLevel ?? request.thinkingLevel);
+				}
 				if (
 					loopGate &&
 					stickyFull !== CONFIG!.models.strong &&
 					stickyFull !== CONFIG!.frontier?.model &&
 					stickyFull !== CONFIG!.models.auditor &&
-					(answers >= loopGate.afterRequests || toolErrorsThisTurn(request.messages) >= loopGate.afterErrors)
+					(answers >= loopGate.afterRequests || errors >= loopGate.afterErrors)
 				) {
 					const lastCheck = request.state?.lastLoopCheckAt;
 					if (lastCheck === undefined || answers - lastCheck >= loopGate.cooldownRequests) {
-						const pLooping = await classifyLoop(recentTurnTrace(request.messages), request.signal, ctx);
+						const { pLooping, latencyMs } = await classifyLoop(recentTurnTrace(request.messages), request.signal, ctx);
+						// A dedicated calibration line for every check — keep and error
+						// verdicts included. No `routed` field, so frontier spend counting
+						// (frontierRequestsThisMonth) ignores it automatically.
+						log({
+							...(sid ? { sessionId: sid } : {}),
+							event: "loop_check",
+							stickyModel: stickyFull,
+							decision: pLooping === null ? "error" : pLooping >= loopGate.threshold ? "escalate" : "keep",
+							pLooping,
+							answers,
+							toolErrors: errors,
+							latencyMs,
+						});
 						const loopState: RouterState = cappedState
 							? { ...cappedState, lastLoopCheckAt: answers }
 							: { pComplex: null, pResearch: null, pJudgment: null, model: stickyFull, source: "state", lastLoopCheckAt: answers };
 						if (pLooping !== null && pLooping >= loopGate.threshold) {
-							log({ reason: request.reason, source: "state", routed: CONFIG!.models.strong, note: `loopGate escalated (pLooping=${pLooping})` });
+							log({
+								...(sid ? { sessionId: sid } : {}),
+								reason: request.reason,
+								source: "state",
+								routed: CONFIG!.models.strong,
+								answers,
+								toolErrors: errors,
+								note: `loopGate escalated (pLooping=${pLooping})`,
+							});
 							return routeTo(request, ctx, CONFIG!.models.strong, { ...loopState, model: CONFIG!.models.strong }, sticky.thinkingLevel ?? request.thinkingLevel);
 						}
 						return routeTo(request, ctx, stickyFull, loopState, sticky.thinkingLevel ?? request.thinkingLevel);
@@ -1418,7 +1547,7 @@ export default function (pi: ExtensionAPI) {
 			// Steering mid-turn: reuse the turn's stored decision instead of paying
 			// another classification. Falls through when no state exists yet.
 			if (isSteering(request.messages) && request.state?.model) {
-				log({ reason: request.reason, source: "state", routed: request.state.model, pComplex: request.state.pComplex, pResearch: request.state.pResearch, pJudgment: request.state.pJudgment });
+				log({ ...(sid ? { sessionId: sid } : {}), reason: request.reason, source: "state", routed: request.state.model, pComplex: request.state.pComplex, pResearch: request.state.pResearch, pJudgment: request.state.pJudgment });
 				return routeTo(request, ctx, request.state.model);
 			}
 			// Deliberate escalation: `max` on a frontier-configured router goes
@@ -1426,7 +1555,7 @@ export default function (pi: ExtensionAPI) {
 			// the expensive seat, and a verdict could never justify it on its own.
 			if (CONFIG.frontier && request.thinkingLevel === "max") {
 				const manualState: RouterState = { pComplex: null, pResearch: null, pJudgment: null, model: CONFIG.frontier.model, source: "state" };
-				log({ reason: request.reason, source: "state", routed: CONFIG.frontier.model, note: "manual frontier escalation" });
+				log({ ...(sid ? { sessionId: sid } : {}), reason: request.reason, source: "state", routed: CONFIG.frontier.model, note: "manual frontier escalation" });
 				return routeTo(request, ctx, CONFIG.frontier.model, manualState);
 			}
 			// New user message: the decision model judges the work. A selected
@@ -1439,6 +1568,7 @@ export default function (pi: ExtensionAPI) {
 			if (escalated && !CONFIG.tags) {
 				const manualState: RouterState = { pComplex: null, pResearch: null, pJudgment: null, model: CONFIG.models.strong, source: "state" };
 				log({
+					...(sid ? { sessionId: sid } : {}),
 					reason: request.reason,
 					source: "state",
 					routed: CONFIG.models.strong,
@@ -1448,10 +1578,15 @@ export default function (pi: ExtensionAPI) {
 				});
 				return routeTo(request, ctx, CONFIG.models.strong, manualState);
 			}
-			const verdict = await classifyTurn(request, ctx);
+			const { verdict, latencyMs } = await classifyTurn(request, ctx);
 			let model: string;
 			let source: RouterState["source"];
 			let note: string | undefined;
+			let kept = false;
+			// Whether stickySession asked the pivot question this pass — the log
+			// line records pPivot/stickyKept only for those turns (same condition
+			// classifyTurn uses to add the question).
+			const pivotAsked = CONFIG.stickySession?.enabled === true && request.state?.model !== undefined && !escalated;
 			if (verdict === null) {
 				model = BY_LEVEL[request.thinkingLevel] ?? CONFIG.models.workhorse;
 				source = "fallback";
@@ -1475,9 +1610,9 @@ export default function (pi: ExtensionAPI) {
 				// keeps the previous turn's model — the prompt cache is worth more
 				// than a marginal verdict change. A complex verdict only overrides
 				// the keep when the kept model is the workhorse.
-				const kept =
-					CONFIG.stickySession &&
-					request.state?.model &&
+				kept =
+					CONFIG.stickySession !== undefined &&
+					request.state?.model !== undefined &&
 					verdict.pPivot !== undefined &&
 					verdict.pPivot < CONFIG.stickySession.pivotThreshold &&
 					!(verdict.pComplex >= CONFIG.threshold && request.state.model === CONFIG.models.workhorse);
@@ -1520,6 +1655,7 @@ export default function (pi: ExtensionAPI) {
 				...(verdict?.tags ? { tags: verdict.tags } : {}),
 			};
 			log({
+				...(sid ? { sessionId: sid } : {}),
 				reason: request.reason,
 				source,
 				routed: model,
@@ -1528,6 +1664,8 @@ export default function (pi: ExtensionAPI) {
 				pResearch: state.pResearch,
 				pJudgment: state.pJudgment,
 				promptChars: lastUserText(request.messages).length,
+				...(pivotAsked ? { pPivot: verdict?.pPivot ?? null, stickyKept: kept } : {}),
+				...(latencyMs !== null ? { latencyMs } : {}),
 				...(state.tags ? { tags: state.tags } : {}),
 				...(note ? { note } : {}),
 			});

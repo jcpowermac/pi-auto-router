@@ -5,7 +5,7 @@
 //
 // Run: node bench/test-classifierProvider.mjs
 
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -193,6 +193,77 @@ eq("string probability message present", typeof result.errorMessage, "string");
 current = { calls: 0, body: { answers: {} } };
 result = await classify(model, context({ q1: { type: "choice", instructions: "pick", criteria: { a: "A", b: "B" } } }), undefined);
 eq("missing answer errors", result.stopReason, "error");
+
+// --- classify() telemetry: one metadata-only event:"classify" JSONL line per call ---
+const TELEMETRY_LOG = `${FAKE_HOME}/.pi/agent/telemetry.jsonl`;
+const telemetry = await loadProvider("telemetry", {
+	logFile: TELEMETRY_LOG,
+	classifier: { provider: "myjev", url: "http://classifier.test/v1/systemone", model: "stub-m", key: "secret", timeoutMs: 5_000, retries: 1 },
+});
+const classifyTel = telemetry?.cfg?.classifiers?.["typesafe-system-one"]?.classify;
+const readClassifyLog = async () => {
+	for (let i = 0; i < 100; i++) {
+		try {
+			return readFileSync(TELEMETRY_LOG, "utf8").trim().split("\n")
+				.map((line) => { try { return JSON.parse(line); } catch { return null; } });
+		} catch { /* log not written yet */ }
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	return [];
+};
+// Log writes are fire-and-forget: poll until at least n classify lines exist.
+const waitForClassifyCount = async (n) => {
+	for (let i = 0; i < 100; i++) {
+		const entries = (await readClassifyLog()).filter((e) => e?.event === "classify");
+		if (entries.length >= n) return entries;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	return (await readClassifyLog()).filter((e) => e?.event === "classify");
+};
+const choiceQ = { q1: { type: "choice", instructions: "pick", criteria: { a: "A", b: "B" } } };
+
+// A successful call appends one line with the call metadata — never prompt or state text.
+current = { calls: 0, body: currentBody(choiceQ) };
+let telResult = await classifyTel(model, context(choiceQ), { sessionId: "sess-42" });
+eq("telemetry scenario classify succeeds", telResult.stopReason, "stop");
+let telEntries = await waitForClassifyCount(1);
+eq("one classify log line per call", telEntries.length, 1);
+eq("classify log line carries sessionId", telEntries[0]?.sessionId, "sess-42");
+eq("classify log line event", telEntries[0]?.event, "classify");
+eq("classify log line provider", telEntries[0]?.provider, "myjev");
+eq("classify log line model", telEntries[0]?.model, "stub-m");
+eq("classify log line questionCount", telEntries[0]?.questionCount, 1);
+eq("classify log line stopReason", telEntries[0]?.stopReason, "stop");
+eq("classify log line latencyMs is numeric", typeof telEntries[0]?.latencyMs, "number");
+eq("classify log line has ts", typeof telEntries[0]?.ts, "string");
+eq("classify log line is metadata-only", ["questions", "state", "answers"].every((k) => !(k in (telEntries[0] ?? {}))), true);
+
+// A call without options.sessionId omits the field instead of logging an empty one.
+current = { calls: 0, body: currentBody(choiceQ) };
+telResult = await classifyTel(model, context(choiceQ), undefined);
+telEntries = await waitForClassifyCount(2);
+eq("a call without sessionId logs one more line", telEntries.length, 2);
+eq("classify log line omits sessionId when absent", !("sessionId" in (telEntries[1] ?? {})), true);
+
+// A failed call is logged too, with its error stopReason.
+current = { calls: 0, error: new Error("connection refused") };
+telResult = await classifyTel(model, context(choiceQ), undefined);
+telEntries = await waitForClassifyCount(3);
+eq("a failed call logs its line", telEntries.length, 3);
+eq("failed classify log line stopReason", telEntries[2]?.stopReason, "error");
+
+// classifier.logCalls: false opts out of the telemetry entirely.
+const quiet = await loadProvider("quiet", {
+	logFile: TELEMETRY_LOG,
+	classifier: { provider: "myjev", url: "http://classifier.test/v1/systemone", model: "stub-m", key: "secret", timeoutMs: 5_000, retries: 1, logCalls: false },
+});
+const classifyQuiet = quiet?.cfg?.classifiers?.["typesafe-system-one"]?.classify;
+current = { calls: 0, body: currentBody(choiceQ) };
+telResult = await classifyQuiet(model, context(choiceQ), undefined);
+eq("logCalls false classify still succeeds", telResult.stopReason, "stop");
+await new Promise((resolve) => setTimeout(resolve, 150));
+telEntries = (await readClassifyLog()).filter((e) => e?.event === "classify");
+eq("logCalls false writes no log line", telEntries.length, 3);
 
 clearTimeout(timeline);
 rmSync(FAKE_HOME, { recursive: true, force: true });

@@ -10,7 +10,10 @@
  * nothing and Pi runs unchanged.
  */
 
+import { appendFile, mkdir } from "node:fs/promises";
 import { readFileSync as readSync } from "node:fs";
+import { dirname } from "node:path";
+import { performance } from "node:perf_hooks";
 import * as os from "node:os";
 import type {
 	ClassifierAnswer,
@@ -25,6 +28,11 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const CONFIG_PATH = os.homedir() + "/.pi/agent/auto-router.json";
 
+/** Expand a leading ~ to the home directory, like a shell would. */
+function expandHome(path: string): string {
+	return path.startsWith("~") ? os.homedir() + path.slice(1) : path;
+}
+
 /** The classifier block of ~/.pi/agent/auto-router.json, with defaults. */
 interface ClassifierConfig {
 	providerId: string;
@@ -34,6 +42,10 @@ interface ClassifierConfig {
 	timeoutMs: number;
 	retries: number;
 	contextWindow: number;
+	/** Decision log shared with the router; one metadata-only
+	 * event:"classify" line per call unless classifier.logCalls is false. */
+	logFile: string;
+	logCalls: boolean;
 }
 
 /** Read the classifier block over defaults. Null when unusable — the caller
@@ -78,6 +90,11 @@ function loadConfig(): ClassifierConfig | null {
 		timeoutMs: Math.max(1_000, numberOr(c.timeoutMs, 30_000, 1_000, 600_000)),
 		retries: Math.floor(numberOr(c.retries, 1, 0, 5)),
 		contextWindow: Math.max(1, numberOr(c.contextWindow, 32_768, 1, 100_000_000)),
+		logFile:
+			typeof (parsed as Record<string, unknown>).logFile === "string" && (parsed as Record<string, unknown>).logFile
+				? expandHome((parsed as Record<string, unknown>).logFile as string)
+				: os.homedir() + "/.pi/agent/auto-router.jsonl",
+		logCalls: c.logCalls !== false,
 	};
 }
 
@@ -150,7 +167,7 @@ function readAnswer(id: string, question: ClassifierQuestion, answer: Record<str
 /** Classify over the configured /v1/systemone endpoint. Never throws: every
  * failure resolves to a ClassifierResult with stopReason "error" (or
  * "aborted" when the caller's signal aborted). */
-const classify: ProviderClassifier["classify"] = async function (
+const classifyAnswer: ProviderClassifier["classify"] = async function (
 	model: ClassifierModel<"typesafe-system-one">,
 	context: ClassifierContext,
 	options?: ClassifierOptions,
@@ -217,6 +234,34 @@ const classify: ProviderClassifier["classify"] = async function (
 		output.answers[id] = parsed;
 	}
 	return output;
+};
+
+/** classifyAnswer plus one metadata-only telemetry line appended to the
+ * router's decision log (the same auto-router.jsonl), fire-and-forget — never
+ * prompt or state text, and never a failed turn. classifier.logCalls !== false
+ * defaults to on. */
+const classify: ProviderClassifier["classify"] = async function (
+	model: ClassifierModel<"typesafe-system-one">,
+	context: ClassifierContext,
+	options?: ClassifierOptions,
+): Promise<ClassifierResult> {
+	const t0 = performance.now();
+	const result = await classifyAnswer(model, context, options);
+	const cfg = CONFIG!;
+	if (cfg.logCalls) {
+		const line = JSON.stringify({
+			ts: new Date().toISOString(),
+			...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+			event: "classify",
+			provider: model.provider,
+			model: model.id,
+			questionCount: Object.keys(context.questions).length,
+			stopReason: result.stopReason,
+			latencyMs: Math.round(performance.now() - t0),
+		}) + "\n";
+		mkdir(dirname(cfg.logFile), { recursive: true }).then(() => appendFile(cfg.logFile, line)).catch(() => {});
+	}
+	return result;
 };
 
 export default function (pi: ExtensionAPI) {
