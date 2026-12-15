@@ -29,10 +29,11 @@
  *
  * The classifier speaks the TypeSafe System One protocol (`/v1/systemone`),
  * served by any Jev-like server — oMLX on macOS, llama.cpp >= 0.6.0 or vLLM
- * on Linux, or a remote gateway (see README). When the classifier is
- * registered as a provider (extensions/classifier-provider.ts), the model
- * registry answers the classification calls; otherwise the router posts
- * directly to classifier.url. Everything machine-specific lives in
+ * on Linux, or a remote gateway (see README). The router always posts
+ * directly to classifier.url so partial optional answers (judgment, pivot,
+ * tags) degrade without failing the call; extensions/classifier-provider.ts
+ * separately registers the same endpoint as a provider for models.classify()
+ * (codemode and other extensions). Everything machine-specific lives in
  * ~/.pi/agent/auto-router.json — never in this repo. Without a config file
  * the extension registers nothing and Pi runs unchanged.
  */
@@ -42,7 +43,7 @@ import { readFileSync as readSync } from "node:fs";
 import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
 import * as os from "node:os";
-import type { ClassifierApi, ClassifierModel, ClassifierQuestion, Message } from "@earendil-works/pi-ai";
+import type { ClassifierQuestion, Message } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ModelRoute, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
 
 const CONFIG_PATH = os.homedir() + "/.pi/agent/auto-router.json";
@@ -503,12 +504,6 @@ async function postClassifier(
 	});
 }
 
-/** The classifier model registered as a provider (see
- * extensions/classifier-provider.ts), when the registry has one. */
-function findClassifier(ctx: ExtensionContext): ClassifierModel<ClassifierApi> | undefined {
-	return ctx?.modelRegistry?.findOfType?.("classifier", CONFIG!.classifier.provider, CONFIG!.classifier.model);
-}
-
 /** The question set for a fresh turn: the two routing questions, judgment
  * when an auditor exists, tags when enabled, and the stickySession pivot
  * question for a follow-up with a previous model to keep. */
@@ -584,34 +579,23 @@ function readAnswers(answers: unknown): {
 	};
 }
 
-/** A complete verdict from raw answers, or null when the two required
- * probabilities are missing. */
-function verdictFrom(answers: unknown): Verdict | null {
-	const { pComplex, pResearch, pJudgment, pPivot, ...tagValues } = readAnswers(answers);
-	if (!isProb(pComplex) || !isProb(pResearch)) return null;
-	return {
-		pComplex,
-		pResearch,
-		...(isProb(pJudgment) ? { pJudgment } : {}),
-		...(isProb(pPivot) ? { pPivot } : {}),
-		...tagValues,
-	};
-}
-
 /** Classify the new user message. Null verdict when unavailable, plus the
- * latency of the attempt (null when the prompt was empty and nothing ran) —
- * the fresh-turn log line is the calibration record. Registry-first: a
- * classifier registered as a provider answers through models.classify();
- * otherwise the router posts to classifier.url directly. */
-async function classifyTurn(request: RouterRequest, ctx: ExtensionContext): Promise<{ verdict: Verdict | null; latencyMs: number | null }> {
+ * latency of the attempt (null when the prompt was empty and nothing ran) and
+ * whether the stickySession pivot question rode this pass — the fresh-turn
+ * log line is the calibration record. Always posts directly to
+ * classifier.url, never through models.classify(): partial optional answers
+ * (judgment/pivot/tags) must degrade without failing the call, and router
+ * turns must not be double-counted as classifier-provider.ts's
+ * `event: "classify"` lines. */
+async function classifyTurn(request: RouterRequest): Promise<{ verdict: Verdict | null; latencyMs: number | null; pivotAsked: boolean }> {
 	const prompt = lastUserText(request.messages).slice(0, 16_000);
-	if (!prompt) return { verdict: null, latencyMs: null };
+	if (!prompt) return { verdict: null, latencyMs: null, pivotAsked: false };
 	const t0 = performance.now();
-	const verdict = await classifyTurnVerdict(request, ctx, prompt);
-	return { verdict, latencyMs: Math.round(performance.now() - t0) };
+	const { verdict, pivotAsked } = await classifyTurnVerdict(request, prompt);
+	return { verdict, pivotAsked, latencyMs: Math.round(performance.now() - t0) };
 }
 
-async function classifyTurnVerdict(request: RouterRequest, ctx: ExtensionContext, prompt: string): Promise<Verdict | null> {
+async function classifyTurnVerdict(request: RouterRequest, prompt: string): Promise<{ verdict: Verdict | null; pivotAsked: boolean }> {
 	// stickySession: a follow-up prompt with a previous model to keep gets the
 	// pivot question answered in the same pass — no extra call. Escalated
 	// levels never reach this branch's pivot (the outcome is fixed anyway).
@@ -621,19 +605,14 @@ async function classifyTurnVerdict(request: RouterRequest, ctx: ExtensionContext
 		!["high", "max", "xhigh"].includes(request.thinkingLevel)
 			? previousUserText(request.messages)
 			: "";
+	const pivotAsked = prevText !== "";
 	const state: Record<string, string> = prevText ? { previous_prompt: prevText, prompt } : { prompt };
-	const questions = freshQuestions(prevText !== "");
-	const classifierModel = findClassifier(ctx);
-	if (classifierModel && typeof ctx.modelRegistry.classify === "function") {
-		const sid = sessionId(ctx);
-		const result = await ctx.modelRegistry.classify(classifierModel, { state, questions }, { signal: request.signal, ...(sid ? { sessionId: sid } : {}) });
-		return result.stopReason === "stop" ? verdictFrom(result.answers) : null;
-	}
+	const questions = freshQuestions(pivotAsked);
 	for (let attempt = 0; ; attempt++) {
 		try {
 			const response = await postClassifier(state, questions, "You judge software engineering work requests.", request.signal, CONFIG!.classifier.timeoutMs);
 			// Retry only transient failures; a 400/401/404 will not heal in 2 s.
-			if (!response.ok && response.status !== 429 && response.status < 500) { await response.body?.cancel()?.catch(() => {}); return null; }
+			if (!response.ok && response.status !== 429 && response.status < 500) { await response.body?.cancel()?.catch(() => {}); return { verdict: null, pivotAsked }; }
 			if (!response.ok) { await response.body?.cancel()?.catch(() => {}); }
 			if (response.ok) {
 				const body = (await response.json()) as { answers?: unknown };
@@ -645,18 +624,18 @@ async function classifyTurnVerdict(request: RouterRequest, ctx: ExtensionContext
 				// a bare `continue` here used to bypass the retry bound and hang).
 				if (isProb(pComplex) && isProb(pResearch)) {
 					if (isProb(pJudgment) || !CONFIG!.models.auditor) {
-						return { pComplex, pResearch, ...(isProb(pJudgment) ? { pJudgment } : {}), ...(isProb(pPivot) ? { pPivot } : {}), ...tagValues };
+						return { verdict: { pComplex, pResearch, ...(isProb(pJudgment) ? { pJudgment } : {}), ...(isProb(pPivot) ? { pPivot } : {}), ...tagValues }, pivotAsked };
 					}
 					if (attempt >= CONFIG!.classifier.retries) {
-							console.warn("pi-auto-router: classifier dropped the judgment answer; routing without judgment.");
-							return { pComplex, pResearch, ...(isProb(pPivot) ? { pPivot } : {}), ...tagValues };
+						console.warn("pi-auto-router: classifier dropped the judgment answer; routing without judgment.");
+						return { verdict: { pComplex, pResearch, ...(isProb(pPivot) ? { pPivot } : {}), ...tagValues }, pivotAsked };
 					}
 				}
 			}
 		} catch {
-			return null; // abort or timeout: do not hammer a stuck server
+			return { verdict: null, pivotAsked }; // abort or timeout: do not hammer a stuck server
 		}
-		if (attempt >= CONFIG!.classifier.retries) return null;
+		if (attempt >= CONFIG!.classifier.retries) return { verdict: null, pivotAsked };
 		await new Promise((resolve) => setTimeout(resolve, 2_000));
 	}
 }
@@ -684,8 +663,8 @@ async function classifyLoopVerdict(trace: string, signal: AbortSignal | undefine
 		},
 	};
 	try {
-		// Always use the direct path with a 5 s cap so a down registry classifier
-		// cannot stall a continuation loop (the registry path uses the 30 s timeout
+		// Always use the direct path with a 5 s cap so a down classifier cannot
+		// stall a continuation loop (the fresh-turn path uses the 30 s timeout
 		// with retries). Single attempt, never retried.
 		const response = await postClassifier({ trace }, questions, "You judge agent turn progress.", signal, Math.min(CONFIG!.classifier.timeoutMs, 5_000));
 		if (!response.ok) return null;
@@ -997,15 +976,11 @@ export default function (pi: ExtensionAPI) {
 				});
 				return routeTo(request, ctx, CONFIG.models.strong, manualState);
 			}
-			const { verdict, latencyMs } = await classifyTurn(request, ctx);
+			const { verdict, latencyMs, pivotAsked } = await classifyTurn(request);
 			let model: string;
 			let source: RouterState["source"];
 			let note: string | undefined;
 			let kept = false;
-			// Whether stickySession asked the pivot question this pass — the log
-			// line records pPivot/stickyKept only for those turns (same condition
-			// classifyTurn uses to add the question).
-			const pivotAsked = CONFIG.stickySession?.enabled === true && request.state?.model !== undefined && !escalated;
 			if (verdict === null) {
 				model = BY_LEVEL[request.thinkingLevel] ?? CONFIG.models.workhorse;
 				source = "fallback";

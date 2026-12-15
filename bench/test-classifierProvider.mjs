@@ -138,6 +138,53 @@ current = { calls: 0, body: { answers: { q3: { type: "score", score: 2, confiden
 result = await classify(model, context({ q3: { type: "score", instructions: "rate", criteria: ["low", "mid", "high"] } }), undefined);
 eq("native score answer is accepted", JSON.stringify(result.answers.q3), JSON.stringify({ type: "score", score: 2, confidence: 0.9 }));
 
+// --- probabilities must be probabilities, not logits ---
+// A probability outside [0, 1] errors; it must never flow into a verdict.
+current = { calls: 0, body: { answers: { q1: { type: "choice", choice: "b", probabilities: { a: -0.5, b: 1.2 } } } } };
+result = await classify(model, context({ q1: { type: "choice", instructions: "pick", criteria: { a: "A", b: "B" } } }), undefined);
+eq("probability above 1 errors", result.stopReason, "error");
+current = { calls: 0, body: { answers: { q1: { type: "choice", choice: "a", probabilities: { a: 1.4, b: -0.2 } } } } };
+result = await classify(model, context({ q1: { type: "choice", instructions: "pick", criteria: { a: "A", b: "B" } } }), undefined);
+eq("probability below 0 errors", result.stopReason, "error");
+
+// bool/noul answers outside [0, 1] error too.
+current = { calls: 0, body: { answers: { q2: { type: "noul", noul: 1.5 } } } };
+result = await classify(model, context({ q2: { type: "bool", instructions: "is it", criteria: { true: "y", false: "n" } } }), undefined);
+eq("noul above 1 errors", result.stopReason, "error");
+current = { calls: 0, body: { answers: { q2: { type: "noul", noul: -0.5 } } } };
+result = await classify(model, context({ q2: { type: "bool", instructions: "is it", criteria: { true: "y", false: "n" } } }), undefined);
+eq("noul below 0 errors", result.stopReason, "error");
+
+// score: label keys instead of index keys error — never a NaN score.
+current = { calls: 0, body: { answers: { q3: { type: "choice", probabilities: { low: 0.8, high: 0.2 } } } } };
+result = await classify(model, context({ q3: { type: "score", instructions: "rate", criteria: ["low", "mid", "high"] } }), undefined);
+eq("label keys on a score question error", result.stopReason, "error");
+eq("label-key score is never NaN", Number.isNaN(result.answers?.q3?.score), false);
+
+// score: a missing index key errors instead of skipping it.
+current = { calls: 0, body: { answers: { q3: { type: "choice", probabilities: { 0: 0.5, 2: 0.5 } } } } };
+result = await classify(model, context({ q3: { type: "score", instructions: "rate", criteria: ["low", "mid", "high"] } }), undefined);
+eq("a missing score index errors", result.stopReason, "error");
+
+// score: a native answer outside the criteria range errors.
+current = { calls: 0, body: { answers: { q3: { type: "score", score: 4.2, confidence: 0.9 } } } };
+result = await classify(model, context({ q3: { type: "score", instructions: "rate", criteria: ["low", "mid", "high"] } }), undefined);
+eq("native score above the criteria range errors", result.stopReason, "error");
+current = { calls: 0, body: { answers: { q3: { type: "score", score: -0.5, confidence: 0.9 } } } };
+result = await classify(model, context({ q3: { type: "score", instructions: "rate", criteria: ["low", "mid", "high"] } }), undefined);
+eq("native score below the criteria range errors", result.stopReason, "error");
+
+// score: sub-1 probability sums clamp confidence at 0 instead of going negative.
+current = { calls: 0, body: { answers: { q3: { type: "choice", probabilities: { 0: 0.3, 1: 0.3, 2: 0.3 } } } } };
+result = await classify(model, context({ q3: { type: "score", instructions: "rate", criteria: ["low", "mid", "high"] } }), undefined);
+eq("sub-1 sum still answers", result.stopReason, "stop");
+eq("sub-1 sum confidence is clamped at 0", result.answers.q3.confidence, 0);
+
+// choice: an out-of-range confidence field is clamped, not passed through.
+current = { calls: 0, body: { answers: { q1: { type: "choice", choice: "b", probabilities: { a: 0.3, b: 0.7 }, confidence: 1.4 } } } };
+result = await classify(model, context({ q1: { type: "choice", instructions: "pick", criteria: { a: "A", b: "B" } } }), undefined);
+eq("choice confidence clamps to 1", result.answers.q1.confidence, 1);
+
 // --- classify() failure modes ---
 // Images on a text-only model are rejected without a request.
 current = { calls: 0, body: {} };

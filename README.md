@@ -72,9 +72,12 @@ in `~/.pi/agent/auto-router.json` — never in this repo, no environment variabl
 
    Optionally, add or symlink `.../extensions/classifier-provider.ts` the same
    way to register your Jev-like `/v1/systemone` classifier as a pi provider.
-   That lets registry-first consumers (e.g. `models.classify()` from a
-   subagent) reach the same decision model without a direct HTTP client; the
-   router itself talks to the endpoint directly and works without it.
+   That serves `models.classify()` (codemode and other extensions) so they
+   reach the same decision model without a direct HTTP client. The router
+   itself always posts to the endpoint directly: partial optional answers
+   (`judgment`/`pivot`/`tags`) must degrade without failing the call, and its
+   turns are not double-counted as the provider's `event: "classify"` log
+   lines.
 
 3. Copy [config.example.json](config.example.json) to `~/.pi/agent/auto-router.json`
    and set your `provider` and the models you use (full `provider/model-id`

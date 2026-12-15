@@ -593,44 +593,35 @@ eq("high with tags still classifies for the tags", current.calls, 1);
 eq("high with tags routes to strong", r.routed, "testprov/strong-m");
 eq("high with tags logs the tag answers", JSON.stringify(r.tags), JSON.stringify({ touches_auth: "yes", touches_database: "no", docs_only: "yes" }));
 
-// --- registry-first classifier dispatch ---
-// When the classifier is registered as a provider (extensions/classifier-provider.ts),
-// the registry answers instead of a direct fetch; a registry miss keeps fetch.
+// --- direct dispatch: a registry classifier on ctx is never used ---
+// classifier-provider.ts serves models.classify() (codemode and extensions);
+// the router always posts through postClassifier() so partial optional answers
+// (judgment/pivot/tags) degrade without failing the whole call, and router
+// turns are not double-counted as the provider's `event: "classify"` lines.
 const classifierModel = { type: "classifier", provider: "jev", id: "stub-m", api: "typesafe-system-one", baseUrl: "http://classifier.test/v1/systemone", input: ["text"], contextWindow: 32768 };
-const registryAnswers = {
-	complexity: { type: "choice", choice: "complex", probabilities: { standard: 0.1, complex: 0.9 }, confidence: 0.9 },
-	research: { type: "choice", choice: "self_contained", probabilities: { self_contained: 0.9, web_research: 0.1 }, confidence: 0.9 },
-	judgment: { type: "choice", choice: "do_work", probabilities: { do_work: 0.9, judgment: 0.1 }, confidence: 0.9 },
-};
 const registryCalls = [];
 const classifierRegistry = {
 	find: (provider, id) => ({ provider, id }),
 	findOfType: (type, provider, id) => (type === "classifier" && provider === "jev" && id === "stub-m" ? classifierModel : undefined),
-	classify: async (model, context) => {
-		registryCalls.push({ model, context });
-		return { api: "typesafe-system-one", provider: "jev", model: "stub-m", answers: registryAnswers, stopReason: "stop", timestamp: Date.now() };
+	classify: async () => {
+		registryCalls.push(1);
+		return { api: "typesafe-system-one", provider: "jev", model: "stub-m", answers: {}, stopReason: "error", errorMessage: "must not be called", timestamp: Date.now() };
 	},
 };
 current = { calls: 0, body: scenarios.fullThreeAnswers.body };
 let rr = await registered.route(request(), { modelRegistry: classifierRegistry });
-eq("registry classifier answers the fresh turn", registryCalls.length, 1);
-eq("registry verdict routes complex to strong", rr.model.provider + "/" + rr.model.id, "testprov/strong-m");
-eq("registry path makes no fetch call", current.calls, 0);
-eq("registry context carries the prompt state", registryCalls[0].context.state.prompt, "judge this");
-eq("registry context carries the classifier questions", registryCalls[0].context.questions.complexity.type, "choice");
+eq("a registry classifier present on ctx is never called", registryCalls.length, 0);
+eq("the router posts directly past a registry classifier", current.calls, 1);
+eq("the direct post keeps top-level instructions", current.sent.instructions, "You judge software engineering work requests.");
+eq("the direct post keeps the complexity question", current.sent.questions.complexity.type, "choice");
+eq("the direct verdict still routes judgment to the auditor", rr.model.provider + "/" + rr.model.id, "testprov/auditor-m");
 
-// A failed registry classify falls back to the level map, like a dead server.
-classifierRegistry.classify = async () => ({ api: "typesafe-system-one", provider: "jev", model: "stub-m", answers: {}, stopReason: "error", errorMessage: "down", timestamp: Date.now() });
+// Partial-answer resilience holds on the direct path with the registry present.
+current = { calls: 0, body: scenarios.missingJudgment.body };
 rr = await registered.route(request(), { modelRegistry: classifierRegistry });
-eq("registry classifier failure falls back to the level map", rr.model.provider + "/" + rr.model.id, "testprov/workhorse-m");
-eq("registry failure source is fallback", rr.state.source, "fallback");
-
-// A findOfType miss keeps the direct fetch path working.
-const missRegistry = { find: registry.find, findOfType: () => undefined, classify: classifierRegistry.classify };
-current = { calls: 0, body: scenarios.researchAnswer.body };
-rr = await registered.route(request(), { modelRegistry: missRegistry });
-eq("registry miss falls back to fetch", current.calls, 1);
-eq("fetch fallback routes by the body verdict", rr.model.provider + "/" + rr.model.id, "testprov/researcher-m");
+eq("a missing judgment still degrades past the registry", rr.state.source, "classifier");
+eq("partial answers retry exactly once then route", current.calls, 2);
+eq("the registry classify stayed untouched", registryCalls.length, 0);
 
 // --- loopGate: symptom-based mid-turn escalation ---
 const loopGateExt = await loadExtension("cfg-loop", { loopGate: { enabled: true, afterRequests: 5, afterErrors: 2, threshold: 0.7, cooldownRequests: 3 } });
@@ -719,6 +710,21 @@ eq("stickySession keeps the turn model on a follow-up", sr.model.provider + "/" 
 eq("stickySession logs the keep note", (await waitForLogNote("log-cfg-sticky.jsonl", "stickySession kept model"))?.note, "stickySession kept model (pPivot=0.1)");
 eq("stickySession asks the pivot question in the same pass", current.sent.questions.pivot !== undefined, true);
 eq("pivot state carries the previous prompt", current.sent.state.previous_prompt, "refactor the parser");
+
+// A previous user message with no text (image-only) asks no pivot question, and
+// the fresh-turn log line carries neither pPivot nor stickyKept.
+const imageOnlyTurn = [
+	{ role: "user", content: [{ type: "image", source: { type: "base64", mimeType: "image/png", data: "aGk=" } }] },
+	{ role: "assistant", content: "a", model: "testprov/researcher-m" },
+	{ role: "user", content: "continue the refactor" },
+];
+current = { calls: 0, body: scenarios.plainAnswer.body };
+sr = await stickyExt.route(stickyRequest(imageOnlyTurn, stickyState("testprov/researcher-m")), { modelRegistry: registry });
+eq("an empty previous prompt asks no pivot question", current.sent.questions.pivot === undefined, true);
+eq("an empty previous prompt sends no previous_prompt", current.sent.state.previous_prompt === undefined, true);
+eq("no pivot answer means no keep", sr.model.provider + "/" + sr.model.id, "testprov/workhorse-m");
+const noPivotEntry = await waitForLogEntry("log-cfg-sticky.jsonl", (e) => e?.promptChars === "continue the refactor".length && !("pPivot" in e));
+eq("an unasked pivot omits pPivot and stickyKept from the log", noPivotEntry !== null && !("stickyKept" in noPivotEntry), true);
 
 // A topic pivot re-routes by the fresh verdict.
 current = { calls: 0, body: pivotBody(0.1, 0.9) };
