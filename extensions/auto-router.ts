@@ -252,8 +252,8 @@ function loadConfig(): Config | null {
 		console.warn(`pi-auto-router: ${CONFIG_PATH} needs non-empty provider, models.workhorse and models.strong — the virtual model is not registered.`);
 		return null;
 	}
-	// Defaults calibrated 2026-12-11: 50 requests keeps the auto-rung to a
-	// marathon backstop (only 3.3% of historical turns reach it); $300/month at
+	// Order-of-magnitude backstop: 50 requests keeps the auto-rung to a
+	// marathon backstop; $300/month at
 	// an assumed $2/request allows 150 frontier requests.
 	const frontier = hasFrontier
 		? {
@@ -750,8 +750,8 @@ function frontierRequestsThisMonth(logFile: string, frontierModel: string): numb
 
 /** The model a long turn should switch to, or null to stay sticky.
  * Rungs are evaluated frontier-first, each on its own threshold, and a rung
- * whose target is already the sticky model is skipped — post-2026-12-18
- * configs set workhorse == strong, so a long GLM turn must not no-op-hop.
+ * whose target is already the sticky model is skipped — configs may set
+ * workhorse == strong, so a long turn must not no-op-hop to its own model.
  * The frontier rung also needs budget left this month (rule 3); when the cap
  * blocks it, `capped` lets the caller record the note once per turn. */
 function escalationTarget(
