@@ -74,9 +74,10 @@ System One server) is registered through `pi.registerProvider()` under
 (in extensions) and `models.getAvailableOfType("classifier")` /
 `models.classify()` (in `codemode`) work everywhere in Pi.
 
-- **Payoff:** custom HTTP/retry plumbing in `auto-router.ts` is now the fallback
-  (dispatch is registry-first) and local $0 classification works for every
-  skill, MCP workflow, and `codemode` script on this machine.
+- **Payoff:** local $0 classification works for every skill, MCP workflow, and
+  `codemode` script on this machine (`auto-router.ts` keeps its own direct
+  `/v1/systemone` post so partial optional answers degrade cleanly without
+  double-counting router turns as direct `event: "classify"` calls).
 
 ### 2. Upgrade `auto-router.ts` to phase-locked routing + symptom-based loop escalation — **implemented** (`stickySession` + `loopGate` + the `:high` short-circuit)
 
@@ -88,7 +89,9 @@ Pi's `jev-router.ts` pattern plus the OpenJev stuckness check, as shipped:
    non-escalated turn the same classifier pass answers one `pivot` question
    (`same_task` vs `new_topic`), and `P(new_topic) < pivotThreshold` keeps the
    previous turn's model to preserve the prompt cache.
-3. **Classify mid-turn *struggle*, not raw turn count:** after
+3. **Classify mid-turn *struggle*, not raw turn count:** consecutive identical
+   failed tool calls (`loopGate.identicalErrorLimit`, default 2) escalate to
+   `strong` immediately in **0 ms** without a classifier call; otherwise, after
    `loopGate.afterRequests` answers (default 12) **or** `loopGate.afterErrors`
    failed tool results (default 2), the classifier sees a short turn trace and
    answers `progressing` vs `looping`; `P(looping) >= loopGate.threshold`
@@ -118,7 +121,7 @@ Your session history has 130 `reviewer` subagent runs. Instead of parsing prose 
 
 ---
 
-## Implemented Architecture on feat/local-classifier-suite
+## Implemented Architecture on `main`
 
 1. **Quick cleanup:** done. `classifyTurn()` short-circuits when `escalated` is
    true and no `tags` block is on; `tags` ships `enabled: false` in
@@ -129,10 +132,13 @@ Your session history has 130 `reviewer` subagent runs. Instead of parsing prose 
    `pi.registerProvider()` so `models.getAvailableOfType("classifier")` returns
    any configured Jev-like `/v1/systemone` model in `codemode` and extensions
    (`classifier.provider`, default `"jev"`; `classifier.enabled: false`
-   unregisters it).
-3. **Symptom-based escalation:** done. `loopGate` replaces blind 10-step
-   escalation as the primary trigger — the OpenJev `progressing` vs `looping`
-   question fires on tool errors or long turns — backed by `stickySession`
-   phase-locking, the `:high`/`:xhigh` short-circuit, and the 8-suite unit
-   gate (`bench/test-*.mjs`, 372 assertions) plus the Pi 1.10.0 `--strict`
+   unregisters it), logging metadata-only `event: "classify"` lines.
+3. **Symptom-based escalation & evaluable telemetry:** done. `loopGate`
+   (including 0 ms `identicalErrorLimit` escalation on repeated identical tool
+   failures, plus logged `event: "loop_check"` calibration lines) replaces blind
+   10-step escalation as the primary trigger, backed by `stickySession`
+   phase-locking (`pPivot` + `stickyKept`), `sessionId` log correlation,
+   `scripts/router-insights.py` (joining router logs to `~/.pi/agent/sessions`
+   for prompt-cache hit rates), and the 8-suite unit gate (`bench/test-*.mjs`,
+   483 assertions + 3 Python `--self-check` gates) plus the Pi 1.10.0 `--strict`
    typecheck.

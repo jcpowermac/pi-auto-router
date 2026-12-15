@@ -616,20 +616,23 @@ so the review seats stay pinned.
 Docs are gated too: `npm run check:doc` byte-matches the embedded extension
 block, and the leak scan over the tree returns nothing.
 
-### Classifier-suite verification (2026-12-14)
+### Classifier-suite & telemetry verification (2026-12-14)
 
-The local-classifier suite on `feat/local-classifier-suite` is held to the
-same gates: `npm test` runs the eight `bench/test-*.mjs` suites (steering,
-classifyTurn, predictedLongModel, decide, riskGate, classifierProvider,
-codemodeTriage, reviewGate) at 372 assertions, all green; `npm run typecheck`
-is `--strict` clean against the Pi 1.10.0 types (`scripts/check-types.mjs`,
-whose release-picker needed a numeric semver sort to prefer 1.10.0 over 1.9.x
-in the same pass); and `npm run check:doc` still byte-matches. The new pieces
-all carry tests: `extensions/classifier-provider.ts` (registering the
-configured `/v1/systemone` server as a first-class Pi `classifier` provider,
-`classifier.provider` default `"jev"`), `scripts/codemode-triage.mjs` (prow /
-review-comment / passage batch triage), and `scripts/review-gate.mjs` (the
-review-loop gate and the position-debiased pairwise judge).
+The local-classifier suite and evaluable telemetry are held to the same gates:
+`npm test` runs all eight `bench/test-*.mjs` suites (steering, classifyTurn,
+predictedLongModel, decide, riskGate, classifierProvider, codemodeTriage,
+reviewGate) at 483 assertions plus the three Python `--self-check` gates
+(`frontier-spend.py`, `session-audit.py`, `router-insights.py`), all green;
+`npm run typecheck` is `--strict` clean against the Pi 1.10.0 types
+(`scripts/check-types.mjs`, whose release-picker uses numeric semver sorting to
+prefer 1.10.0 over 1.9.x); and `npm run check:doc` byte-matches the embedded
+router block. Every new piece carries tests: `extensions/classifier-provider.ts`
+(registering the configured `/v1/systemone` server as a first-class Pi
+`classifier` provider, `classifier.provider` default `"jev"`),
+`scripts/codemode-triage.mjs` (prow / review-comment / passage batch triage and
+shared `/v1/systemone` client), `scripts/review-gate.mjs` (the review-loop gate
+and position-debiased pairwise judge), and `scripts/router-insights.py`
+(decision-log + Pi session join).
 
 ## Classifier benchmark (reference run)
 
