@@ -166,6 +166,7 @@ may fail once right after boot or idle — rerun before concluding the config is
 | `classifier.provider` | `"jev"` | Pi provider id the classifier registers under ([extensions/classifier-provider.ts](extensions/classifier-provider.ts)); keep it distinct from your chat providers |
 | `classifier.enabled` | `true` | `false` unregisters the classifier provider; direct-URL dispatch still works |
 | `classifier.contextWindow` | `32768` | classifier context window, reported by the registered provider model |
+| `classifier.logCalls` | `true` | log one metadata-only `event: "classify"` line per classifier call (`provider`, `model`, `questionCount`, `stopReason`, `latencyMs`) to `logFile`; `false` stops it |
 | `escalateAfterRequests` | `10` | promote a still-running workhorse/researcher turn to the strong model after this many model replies; `0` disables; auditor exempt. The `10` is the code fallback when the key is omitted — `config.example.json` sets `25` alongside `loopGate` because 35.4% of healthy turns reach 10 answers (see [Why stickySession + loopGate](#why-stickysession--loopgate)) |
 | `promoteLongAt` | `0` | promote a fresh workhorse verdict to the strong model when its pComplex ≥ this (predicted-long promotion); `0` disables — the default, because the 2026-12-14 calibration found pComplex does not predict turn length; calibrate against your own history with `scripts/session-audit.py --dump-turns` then `bench/calibrate-predicted-long.mjs` |
 | `frontier.model` | *(unset)* | optional paid tier (`provider/model-id`); omit the whole block to stay free-only |
@@ -188,6 +189,7 @@ may fail once right after boot or idle — rerun before concluding the config is
 | `loopGate.afterErrors` | `2` | failed tool results that trigger a check even before `afterRequests` is reached, whichever comes first |
 | `loopGate.threshold` | `0.7` | P(looping) at or above this escalates the turn to the strong model; anything else — a classifier outage included — stays sticky |
 | `loopGate.cooldownRequests` | `6` | answers a verdict buys before the next check, so a progressing turn is not re-asked every request |
+| `loopGate.identicalErrorLimit` | `2` | consecutive identical failed calls to one tool (same name and arguments) escalate the turn to the strong model immediately — 0 ms, no classifier call; `0` disables |
 | `stickySession.enabled` | *(unset)* | optional session stickiness; delete the block or set `false` to disable. On a fresh, non-escalated turn with a previous model in state, the same classifier pass answers a topic-pivot question |
 | `stickySession.pivotThreshold` | `0.6` | P(new_topic) below this keeps the previous turn's model (preserving its prompt cache), unless the verdict is complex and the kept model is the workhorse |
 
@@ -220,6 +222,45 @@ pass but no routing rule reads them.
 Design detail and the verification methodology: [doc/design.md](doc/design.md).
 Design review and the local-classifier playbook: [doc/classifier-review.md](doc/classifier-review.md).
 Benchmark the classifier pairing yourself with [bench/bench-router.py](bench/bench-router.py).
+
+### Insights: what the router actually did
+
+`scripts/router-insights.py` reads `~/.pi/agent/auto-router.jsonl` and, when a
+`sessionId` is present on the lines (it is, on every line logged by this
+version), joins it to Pi's own session records in
+`~/.pi/agent/sessions/<project>/<id>.jsonl`. That join replaces a separate
+OpenTelemetry span exporter: Pi already writes token and cache usage there, so
+the evaluation gets cache-hit ratios without another dependency tree or a
+`.pi/traces.jsonl` in your repos.
+
+```bash
+python3 scripts/router-insights.py                  # full report (text)
+python3 scripts/router-insights.py --log <path>     # a different decision log
+python3 scripts/router-insights.py --sessions <dir> # a different sessions root
+python3 scripts/router-insights.py --json           # machine-readable output
+python3 scripts/router-insights.py --self-check     # built-in asserts
+```
+
+Four sections:
+
+1. **Routing & Short-Circuits** — fresh turns, counts/shares by `routed` model
+   and `source` (`classifier`, `state`, `fallback`), the `:high`/`:max`
+   short-circuits (classifier calls saved), and the pComplex/pResearch/pJudgment
+   spreads (median, p90) with a borderline band (`0.4 ≤ p < 0.6`) — a large
+   borderline share means re-benchmark the classifier.
+2. **Stickiness & Topic Pivots** — follow-up turns that asked the pivot
+   question, keep rate, and pPivot spread split by kept vs. pivoted.
+3. **Loop Gate & Escalations** — deterministic rung escalations,
+   `identical_error_escalation` triggers by `toolName`, and `loop_check`
+   `keep`/`escalate`/`error` counts with pLooping and classifier-latency
+   spreads.
+4. **Direct Classifier + Session Join** — `event: "classify"` call count and
+   `stopReason` breakdown, latencyMs spread, prompt-cache hit ratio
+   (`cacheRead / (input + cacheRead + cacheWrite)`) across routed sessions, and
+   mid-turn human bail-outs on routed sessions.
+
+Legacy log lines without `sessionId`, `pPivot`, or `event` are skipped, never
+fatal, and the report always exits 0.
 
 ### Cost tier
 
@@ -272,6 +313,7 @@ npm test            # unit tests: steering, classifyTurn, predictedLongModel, de
 npm run check:doc   # doc/design.md's embedded code matches the extension
 python3 scripts/frontier-spend.py --self-check   # spend report asserts
 python3 scripts/session-audit.py --self-check    # session metrics asserts
+python3 scripts/router-insights.py --self-check  # insights report asserts
 python3 scripts/judge.py --self-check            # answer-judge asserts
 ```
 
@@ -355,6 +397,7 @@ scripts/check-types.mjs      # tsc --strict against installed pi types
 scripts/check-doc-sync.py    # verify doc/design.md's embedded code matches the extension
 scripts/frontier-spend.py    # this month's frontier routes from the decision log
 scripts/session-audit.py     # turn/bail-out/struggle/subagent metrics to calibrate the thresholds
+scripts/router-insights.py   # decision log + session cache/outcome report (routing, stickiness, loop gate, classifier calls)
 scripts/judge.py             # best-of-N answer judging via the local classifier
 scripts/codemode-triage.mjs  # noise-gate batch triage: CI logs, review comments, passages
 scripts/review-gate.mjs      # pi-subagents review-loop gate + position-debiased pairwise judge

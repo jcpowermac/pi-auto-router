@@ -110,6 +110,13 @@ down classifier cannot stall a continuation loop. Every check records
 re-asked on every request. Turns already on the strong, auditor, or frontier
 model never consult the gate, and the deterministic rungs always run first.
 
+Before the gate's classifier call, one more deterministic rung fires:
+`repeatedFailedToolCall(messages, loopGate.identicalErrorLimit)` (default `2`,
+integer ≥ 0, `0` disables) escalates the turn to the strong model in **0 ms**
+when the same tool fails the exact same call — same name, same arguments,
+compared via a key-sorted `stableStringify` — `identicalErrorLimit` times in a
+row. See [Evaluable telemetry](#evaluable-telemetry-the-decision-log).
+
 Both the gate and the higher raw ceiling come from the 2026-12-14 audit of this
 machine's real history: `scripts/session-audit.py` over 353 sessions / 2,136
 main-session turns found a median of 6 answers per turn, with **35.4% (756
@@ -264,6 +271,7 @@ flowchart TD
     D -->|"frontier threshold met, budget spent: cap note once per turn, then the strong rung"| ST
     D -->|"frontier threshold met, budget spent, no strong rung: cap note once per turn"| STICKY
     D -->|"answers >= escalateAfterRequests"| ST["strong"]
+    D -->|"identical (toolName, arguments) failed identicalErrorLimit times in a row"| ST
     D -->|"no rung fires, or the sticky model is the auditor"| LG{"loopGate enabled, answers >= afterRequests or tool errors >= afterErrors, cooldown elapsed?"}
     LG -->|"P(looping) >= threshold"| ST
     LG -->|"no check, progressing, or outage: record lastLoopCheckAt"| STICKY["sticky: the model already answering"]
@@ -419,6 +427,69 @@ Failure semantics, verified on the reference machine:
 `classifyTurn` cannot throw and always terminates; `routeTo` degrades to the
 workhorse instead of throwing when a configured model id is missing from the
 catalog. Nothing inside `route()` throws on classifier or catalog problems.
+
+## Evaluable telemetry (the decision log)
+
+Every routing decision appends one JSONL line to `logFile`
+(`~/.pi/agent/auto-router.jsonl`). The original lines carried `ts`, `reason`,
+`source`, `routed`, the verdict probabilities and `promptChars` — enough to
+count frontier spend, not enough to calibrate thresholds. The log is now
+evaluable: the fields below exist so a calibration pass can join routing to
+outcomes, and `scripts/router-insights.py` reads them. Legacy lines without
+these fields stay valid — every reader skips what it does not recognize.
+
+| Field / event | Present on | Meaning |
+|---|---|---|
+| `sessionId` | every line, when Pi exposes one | `ctx.sessionManager.getSessionId()`; omitted otherwise so pre-existing mock `ctx` objects and legacy lines parse unchanged |
+| `latencyMs` | fresh-turn lines when a verdict was attempted; `loop_check`; `classify` | classifier wall time, rounded to ms |
+| `pPivot` | fresh-turn lines where the `stickySession` pass asked the pivot question | P(new_topic); `null` when the verdict was attempted but no pivot answer arrived; the key is omitted entirely when the pivot question was not asked |
+| `stickyKept` | same lines as `pPivot` | `true` when stickySession kept the previous model; `false` when it was evaluated and the turn pivoted or was overridden |
+| `event: "loop_check"` | one per loopGate check, `keep` and `error` verdicts included | calibration line: `decision` is `keep` / `escalate` / `error`, plus `pLooping`, `answers`, `toolErrors`, `stickyModel`, `latencyMs`. Carries **no `routed`**, so `frontierRequestsThisMonth` and `scripts/frontier-spend.py` ignore it automatically |
+| `event: "identical_error_escalation"` | continuation lines that tripped the identical-error rung | `toolName`, `repeatCount`, `answers`, `toolErrors`; the line also carries `routed: <strong>` |
+| `event: "classify"` | one per direct classifier provider call (`extensions/classifier-provider.ts`), unless `classifier.logCalls: false` | metadata only: `provider`, `model`, `questionCount`, `stopReason`, `latencyMs`, `sessionId` when the caller passed one — never prompt or state text |
+
+**`sessionId` instead of an OpenTelemetry span exporter.** Pi already writes
+the token and cache numbers a router evaluation needs to
+`~/.pi/agent/sessions/<project>/<id>.jsonl` — a `{"type":"session","id":...}`
+header plus assistant messages carrying `usage: { input, output, cacheRead,
+cacheWrite }`. Stamping that one id onto each log line lets the two files
+join directly: no `@opentelemetry/*` dependency tree, no `.pi/traces.jsonl`
+cluttering user repos, and no second copy of usage data to keep in sync. The
+join reports what the router actually did to the prompt cache — hit ratio
+`cacheRead / (input + cacheRead + cacheWrite)` across routed sessions — plus
+mid-turn human bail-outs on those sessions; sessions without a matching log
+line are simply not reported.
+
+**Stateless identical-error escalation.** `repeatedFailedToolCall(messages,
+minRepeats)` scans the messages after the last user message. Assistant
+`toolCall` blocks are indexed by `block.id` with a signature of
+`name:stableStringify(arguments)` (object keys sorted, so `{a:1,b:2}` matches
+`{b:2,a:1}`), then each `toolResult` after the last user message is matched
+back to its call via `toolResult.toolCallId` (falling back to the message's
+`toolName` when absent, e.g. synthetic tests). Each signature keeps a
+**consecutive** error count: an `isError` result increments it, a non-error
+result deletes it. Two properties fall out of matching by `toolCallId`:
+
+- *Parallel calls cannot interfere.* `pi-learner`'s `CircuitBreaker` tracked a
+  single scalar, so one parallel call's success wiped another's failure count;
+  per-id correlation keeps `call_1`'s failures separate from `call_2`'s
+  success in the same assistant turn.
+- *No state, no clock.* The counts are recomputed from `messages` on every
+  request — like the answer count — so the rule survives restarts and
+  compaction and cannot drift.
+
+When any signature reaches `loopGate.identicalErrorLimit` and the sticky model
+is escalatable (not strong / auditor / frontier), the turn escalates to the
+strong model in **0 ms** — before the `loop_check` classifier call is even
+attempted — and logs `event: "identical_error_escalation"`. The model already
+retried the exact same call with the exact same arguments and got the exact
+same error; another classifier round-trip would buy nothing.
+
+`scripts/router-insights.py` renders all of the above as four sections —
+Routing & Short-Circuits, Stickiness & Topic Pivots, Loop Gate & Escalations,
+and Direct Classifier + Session Join — via `--log`, `--sessions`, `--json` and
+`--self-check`; see the README for the full flag list. Malformed lines and
+missing files are skipped, never fatal, and the report always exits 0.
 
 ## Risk gating
 
