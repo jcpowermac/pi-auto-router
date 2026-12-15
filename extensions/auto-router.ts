@@ -965,7 +965,6 @@ export default function (pi: ExtensionAPI) {
 			// `high` still classifies and merely defaults to the strong model.
 			const escalatedMax = ["max", "xhigh"].includes(request.thinkingLevel);
 			const escalatedHigh = request.thinkingLevel === "high";
-			const escalated = escalatedMax || escalatedHigh; // log field only
 			// Without guardrail tags the classifier cannot change this outcome — the
 			// escalated level forces the strong model and suppresses every other
 			// route — so it is not asked. With tags on, the same pass still runs so

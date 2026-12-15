@@ -1648,7 +1648,6 @@ export default function (pi: ExtensionAPI) {
 			// `high` still classifies and merely defaults to the strong model.
 			const escalatedMax = ["max", "xhigh"].includes(request.thinkingLevel);
 			const escalatedHigh = request.thinkingLevel === "high";
-			const escalated = escalatedMax || escalatedHigh; // log field only
 			// Without guardrail tags the classifier cannot change this outcome — the
 			// escalated level forces the strong model and suppresses every other
 			// route — so it is not asked. With tags on, the same pass still runs so
@@ -1681,7 +1680,7 @@ export default function (pi: ExtensionAPI) {
 				// request does not land on the research model.
 				const judgment =
 					verdict.pJudgment !== undefined && verdict.pJudgment >= CONFIG.threshold && !complex && !!CONFIG.models.auditor;
-				const research = verdict.pResearch >= CONFIG.threshold && !complex && !judgment;
+				const research = verdict.pResearch >= CONFIG.threshold && !complex && !judgment && CONFIG.models.researcher !== CONFIG.models.workhorse;
 				model = judgment
 					? CONFIG.models.auditor ?? CONFIG.models.workhorse
 					: research
@@ -1743,7 +1742,7 @@ export default function (pi: ExtensionAPI) {
 				reason: request.reason,
 				source,
 				routed: model,
-				escalated,
+				escalated: escalatedMax || (escalatedHigh && model === CONFIG.models.strong),
 				pComplex: state.pComplex,
 				pResearch: state.pResearch,
 				pJudgment: state.pJudgment,

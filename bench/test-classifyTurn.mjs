@@ -593,7 +593,7 @@ current = { calls: 0, body: taggedBody };
 r = await routeVia(tagged, [{ role: "user", content: "small fix" }], "max");
 eq("max with tags still classifies for the tags", current.calls, 1);
 eq("max with tags routes to strong", r.routed, "testprov/strong-m");
-eq("high with tags logs the tag answers", JSON.stringify(r.tags), JSON.stringify({ touches_auth: "yes", touches_database: "no", docs_only: "yes" }));
+eq("max with tags logs the tag answers", JSON.stringify(r.tags), JSON.stringify({ touches_auth: "yes", touches_database: "no", docs_only: "yes" }));
 
 // --- direct dispatch: a registry classifier on ctx is never used ---
 // classifier-provider.ts serves models.classify() (codemode and extensions);
