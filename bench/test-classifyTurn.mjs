@@ -277,13 +277,20 @@ const defaultFrontier = await loadExtension("cfg3", { frontier: { model: "testpr
 eq("frontier block with only a model registers", typeof defaultFrontier?.route, "function");
 
 // --- two-rung escalation cascade ---
-const turnMessages = (answers) => {
+// One model tag per assistant message, in order. The frontier rung counts only
+// strong-model answers, so a marathon fixture must tag them; omitting the list
+// keeps the untagged shape, and untagged answers never count as strong work.
+const turnTags = (count, model) => Array.from({ length: count }, () => ({ provider: "testprov", model }));
+const turnMessages = (answers, modelPerAnswer) => {
 	const messages = [{ role: "user", content: "big task" }];
-	for (let i = 0; i < answers; i++) messages.push({ role: "assistant", content: "a" }, { role: "toolResult", content: "r" });
+	for (let i = 0; i < answers; i++) {
+		const tag = modelPerAnswer?.[i];
+		messages.push({ role: "assistant", content: "a", ...(tag ? { provider: tag.provider, model: tag.model } : {}) }, { role: "toolResult", content: "r" });
+	}
 	return messages;
 };
-const contVia = (reg, stickyId, answers, modelRegistry = registry) => reg.route({
-	reason: "continuation", thinkingLevel: "low", messages: turnMessages(answers), signal: undefined,
+const contVia = (reg, stickyId, answers, modelRegistry = registry, modelPerAnswer) => reg.route({
+	reason: "continuation", thinkingLevel: "low", messages: turnMessages(answers, modelPerAnswer), signal: undefined,
 	state: { pComplex: 0.1, pResearch: 0.1, pJudgment: 0.1, model: `testprov/${stickyId}`, source: "classifier" },
 	previous: { model: { provider: "testprov", id: stickyId }, thinkingLevel: "low" },
 }, { modelRegistry });
@@ -310,19 +317,47 @@ const waitForLogEntry = async (logName, predicate) => {
 	return null;
 };
 
-// Defaults (50/300/2): the frontier rung is a marathon backstop, so 20 answers
-// still escalate only as far as the strong rung, and 50 reaches the frontier.
+// Defaults (50/300/2): the frontier rung is a strong-model marathon backstop,
+// so 20 answers still escalate only as far as the strong rung, and 50 strong
+// answers reach the frontier.
 let esc2 = await contVia(defaultFrontier, "workhorse-m", 20);
 eq("default frontier threshold: 20 answers stop at the strong rung", routedTo(esc2), "testprov/strong-m");
 esc2 = await contVia(defaultFrontier, "workhorse-m", 49);
 eq("default frontier threshold: 49 answers stay on the strong rung", routedTo(esc2), "testprov/strong-m");
-esc2 = await contVia(defaultFrontier, "workhorse-m", 50);
-eq("default frontier threshold: 50 answers reach the frontier", routedTo(esc2), "testprov/frontier-m");
+esc2 = await contVia(defaultFrontier, "strong-m", 50, registry, turnTags(50, "strong-m"));
+eq("default frontier threshold: 50 strong answers reach the frontier", routedTo(esc2), "testprov/frontier-m");
 
 // afterRequests: 0 disables the frontier rung, like escalateAfterRequests: 0.
 const frontierOff = await loadExtension("cfg14", { frontier: { model: "testprov/frontier-m", afterRequests: 0 } });
-esc2 = await contVia(frontierOff, "workhorse-m", 50);
+esc2 = await contVia(frontierOff, "strong-m", 50, registry, turnTags(50, "strong-m"));
 eq("frontier.afterRequests 0 disables the frontier rung", routedTo(esc2), "testprov/strong-m");
+
+// --- strong-scoped count rung (2026-12-16 incident) ---
+// Only strong-model answers count toward frontier.afterRequests: a long
+// workhorse turn neither promotes nor blocks the strong rung, and a turn that
+// hopped to strong with a handful of strong answers never promotes however
+// many workhorse answers it drags behind it.
+const countRung = await loadExtension("cfg-count", { frontier: { model: "testprov/frontier-m", afterRequests: 20 } });
+esc2 = await contVia(countRung, "workhorse-m", 25);
+eq("count rung: 25 workhorse answers reach only the strong rung", routedTo(esc2), "testprov/strong-m");
+esc2 = await contVia(countRung, "strong-m", 25);
+eq("count rung: 25 untagged answers on strong stay sticky", routedTo(esc2), "testprov/strong-m");
+esc2 = await contVia(countRung, "strong-m", 19, registry, turnTags(19, "strong-m"));
+eq("count rung: 19 strong answers do not fire", routedTo(esc2), "testprov/strong-m");
+esc2 = await contVia(countRung, "strong-m", 20, registry, turnTags(20, "strong-m"));
+eq("count rung: 20 strong answers reach the frontier", routedTo(esc2), "testprov/frontier-m");
+
+// Incident replay: 18 workhorse answers, loopGate hopped to strong, then 7
+// strong answers. 25 total tripped the old flat count and burned a frontier
+// slot on a 400 (missing thought_signature); 7 strong answers < 20, so it
+// stays on strong.
+const incidentReplay = await countRung.route({
+	reason: "continuation", thinkingLevel: "low", signal: undefined,
+	messages: turnMessages(25, [...turnTags(18, "workhorse-m"), ...turnTags(7, "strong-m")]),
+	state: { pComplex: 0.1, pResearch: 0.1, pJudgment: 0.1, model: "testprov/strong-m", source: "classifier" },
+	previous: { model: { provider: "testprov", id: "strong-m" }, thinkingLevel: "low" },
+}, { modelRegistry: registry });
+eq("incident replay: 18 workhorse + 7 strong answers stay on strong", routedTo(incidentReplay), "testprov/strong-m");
 
 // Post-12/18 shape: workhorse == strong (GLM). A long turn there must not
 // "escalate" to the model it is already on; it waits for the frontier rung.
@@ -332,16 +367,16 @@ const glmShape = await loadExtension("cfg4", {
 });
 esc2 = await contVia(glmShape, "strong-m", 10);
 eq("long GLM turn does not self-escalate", routedTo(esc2), "testprov/strong-m");
-esc2 = await contVia(glmShape, "strong-m", 50);
+esc2 = await contVia(glmShape, "strong-m", 50, registry, turnTags(50, "strong-m"));
 eq("long GLM turn reaches the frontier at its threshold", routedTo(esc2), "testprov/frontier-m");
-const glmState = (await contVia(glmShape, "strong-m", 50)).state;
+const glmState = (await contVia(glmShape, "strong-m", 50, registry, turnTags(50, "strong-m"))).state;
 eq("frontier escalation carries its model into state", glmState.model, "testprov/frontier-m");
 
 const cascade = await loadExtension("cfg5", { frontier: { model: "testprov/frontier-m", afterRequests: 50 } });
 esc2 = await contVia(cascade, "workhorse-m", 10);
 eq("workhorse turn still escalates to strong first", routedTo(esc2), "testprov/strong-m");
-esc2 = await contVia(cascade, "workhorse-m", 50);
-eq("workhorse turn reaches the frontier past its threshold", routedTo(esc2), "testprov/frontier-m");
+esc2 = await contVia(cascade, "strong-m", 50, registry, turnTags(50, "strong-m"));
+eq("a strong marathon reaches the frontier past its threshold", routedTo(esc2), "testprov/frontier-m");
 esc2 = await contVia(cascade, "auditor-m", 20);
 eq("long auditor turn is exempt from the frontier rung", routedTo(esc2), "testprov/auditor-m");
 
@@ -353,16 +388,16 @@ const lowFrontier = await loadExtension("cfg6", {
 });
 esc2 = await contVia(lowFrontier, "workhorse-m", 7);
 eq("below the frontier threshold the strong rung still fires", routedTo(esc2), "testprov/strong-m");
-esc2 = await contVia(lowFrontier, "workhorse-m", 8);
-eq("frontier threshold below the strong rung fires directly", routedTo(esc2), "testprov/frontier-m");
+esc2 = await contVia(lowFrontier, "strong-m", 8, registry, turnTags(8, "strong-m"));
+eq("frontier threshold below the strong rung fires on strong answers", routedTo(esc2), "testprov/frontier-m");
 
 // Same order with the default strong rung (10): at 8 answers only the frontier
 // rung qualifies, and at 7 both rungs are below threshold so nothing fires.
 const frontierBelowDefaultStrong = await loadExtension("cfg8", {
 	frontier: { model: "testprov/frontier-m", afterRequests: 8 },
 });
-esc2 = await contVia(frontierBelowDefaultStrong, "workhorse-m", 8);
-eq("frontier rung fires alone below the default strong rung", routedTo(esc2), "testprov/frontier-m");
+esc2 = await contVia(frontierBelowDefaultStrong, "strong-m", 8, registry, turnTags(8, "strong-m"));
+eq("frontier rung fires on strong answers below the default strong rung", routedTo(esc2), "testprov/frontier-m");
 esc2 = await contVia(frontierBelowDefaultStrong, "workhorse-m", 7);
 eq("below both thresholds the turn stays sticky", routedTo(esc2), "testprov/workhorse-m");
 
@@ -388,7 +423,7 @@ const seedFrontierLog = (count, badLines = 0, monthPrefix = thisMonth, logName =
 };
 
 seedFrontierLog(150, 1);
-let esc3 = await contVia(budgetShape, "strong-m", 20);
+let esc3 = await contVia(budgetShape, "strong-m", 20, registry, turnTags(20, "strong-m"));
 eq("capped frontier attempt stays on the sticky model", routedTo(esc3), "testprov/strong-m");
 const capEntry = await waitForLogNote("log-cfg9.jsonl", "frontier budget cap reached");
 eq("capped attempt logs the cap note", capEntry?.note, "frontier budget cap reached");
@@ -398,11 +433,11 @@ eq("cap note is a state decision", capEntry?.source, "state");
 // must fall through to the strong model, not just back to sticky.
 const workhorseCapped = await loadExtension("cfg11", { frontier: { model: "testprov/frontier-m", afterRequests: 20 } });
 seedFrontierLog(150, 0, thisMonth, "log-cfg11.jsonl");
-esc3 = await contVia(workhorseCapped, "workhorse-m", 20);
+esc3 = await contVia(workhorseCapped, "workhorse-m", 20, registry, turnTags(20, "strong-m"));
 eq("capped frontier attempt falls through to the strong rung", routedTo(esc3), "testprov/strong-m");
 
 seedFrontierLog(149);
-esc3 = await contVia(budgetShape, "strong-m", 20);
+esc3 = await contVia(budgetShape, "strong-m", 20, registry, turnTags(20, "strong-m"));
 eq("one frontier route under the cap still escalates", routedTo(esc3), "testprov/frontier-m");
 // A capped marathon says so once per turn, not once per request: the state
 // carries frontierCapNoted from the first blocked attempt on.
@@ -417,7 +452,7 @@ const countLogNotes = (logName, prefix) => {
 let cappedState;
 for (let i = 0; i < 3; i++) {
 	const cappedAttempt = await cappedTurn.route({
-		reason: "continuation", thinkingLevel: "low", messages: turnMessages(20), signal: undefined,
+		reason: "continuation", thinkingLevel: "low", messages: turnMessages(20, turnTags(20, "strong-m")), signal: undefined,
 		state: cappedState ?? { pComplex: 0.1, pResearch: 0.1, pJudgment: 0.1, model: "testprov/strong-m", source: "classifier" },
 		previous: { model: { provider: "testprov", id: "strong-m" }, thinkingLevel: "low" },
 	}, { modelRegistry: registry });
@@ -428,15 +463,15 @@ eq("capped state marks the cap note", cappedState.frontierCapNoted, true);
 eq("capped marathon logs the cap note once per turn", countLogNotes("log-cfg16.jsonl", "frontier budget cap reached"), 1);
 
 seedFrontierLog(149, 1);
-esc3 = await contVia(budgetShape, "strong-m", 20);
+esc3 = await contVia(budgetShape, "strong-m", 20, registry, turnTags(20, "strong-m"));
 eq("malformed log lines are skipped, not counted", routedTo(esc3), "testprov/frontier-m");
 
 seedFrontierLog(150, 0, lastMonth);
-esc3 = await contVia(budgetShape, "strong-m", 20);
+esc3 = await contVia(budgetShape, "strong-m", 20, registry, turnTags(20, "strong-m"));
 eq("last month's frontier routes do not count", routedTo(esc3), "testprov/frontier-m");
 
 rmSync(`${FAKE_HOME}/log-cfg9.jsonl`, { force: true });
-esc3 = await contVia(budgetShape, "strong-m", 20);
+esc3 = await contVia(budgetShape, "strong-m", 20, registry, turnTags(20, "strong-m"));
 eq("missing decision log counts as zero spend", routedTo(esc3), "testprov/frontier-m");
 
 // --- session struggle memory ---
@@ -547,7 +582,7 @@ eq("manual max reaches the frontier with the cap spent", maxResult.routed, "test
 // directory makes the read throw, and the turn must still route.
 mkdirSync(`${FAKE_HOME}/log-hostile`, { recursive: true });
 const hostileLog = await loadExtension("cfg15", { frontier: { model: "testprov/frontier-m" }, logFile: `${FAKE_HOME}/log-hostile` });
-esc2 = await contVia(hostileLog, "workhorse-m", 50);
+esc2 = await contVia(hostileLog, "strong-m", 50, registry, turnTags(50, "strong-m"));
 eq("an unreadable decision log counts as zero spend", routedTo(esc2), "testprov/frontier-m");
 
 // No frontier block: max keeps today's behavior (strong).
@@ -626,8 +661,10 @@ eq("partial answers retry exactly once then route", current.calls, 2);
 eq("the registry classify stayed untouched", registryCalls.length, 0);
 
 // --- loopGate: symptom-based mid-turn escalation ---
-const loopGateExt = await loadExtension("cfg-loop", { loopGate: { enabled: true, afterRequests: 5, afterErrors: 2, threshold: 0.7, cooldownRequests: 3 } });
+const LOOP_GATE = { enabled: true, afterRequests: 5, afterErrors: 2, threshold: 0.7, cooldownRequests: 3 };
+const loopGateExt = await loadExtension("cfg-loop", { loopGate: LOOP_GATE });
 const loopBody = { answers: { progress: { type: "choice", choice: "looping", probabilities: { progressing: 0.05, looping: 0.95 }, confidence: 0.9 } } };
+const keepLoopBody = { answers: { progress: { type: "choice", choice: "progressing", probabilities: { progressing: 0.9, looping: 0.1 }, confidence: 0.9 } } };
 const loopTurn = (answers, errors = 0) => {
 	const messages = [{ role: "user", content: "task" }];
 	for (let i = 0; i < answers; i++) messages.push({ role: "assistant", content: "a" }, { role: "toolResult", content: "r" });
@@ -648,7 +685,7 @@ eq("loopGate escalation logs its note", (await waitForLogNote("log-cfg-loop.json
 eq("loopGate asks exactly one progress question", current.sent.questions.progress.type, "choice");
 
 // A progressing verdict keeps the turn sticky; the check is still recorded.
-current = { calls: 0, body: { answers: { progress: { type: "choice", choice: "progressing", probabilities: { progressing: 0.9, looping: 0.1 }, confidence: 0.9 } } } };
+current = { calls: 0, body: keepLoopBody };
 lr = await loopGateExt.route(loopRequest(loopTurn(6), loopState), { modelRegistry: registry });
 eq("a progressing verdict stays sticky", lr.model.provider + "/" + lr.model.id, "testprov/workhorse-m");
 eq("a progressing check is still recorded", lr.state.lastLoopCheckAt, 6);
@@ -678,11 +715,39 @@ lr = await loopGateExt.route(loopRequest(loopTurn(1, 2), loopState), { modelRegi
 eq("tool errors trigger an early loop check", current.calls, 1);
 eq("a looping error turn escalates", lr.model.provider + "/" + lr.model.id, "testprov/strong-m");
 
-// Turns already on strong (or auditor/frontier) never consult the gate.
+// A strong-sticky turn with no frontier tier has nowhere to go: the gate is
+// skipped without a classifier call.
 current = { calls: 0, body: loopBody };
 lr = await loopGateExt.route(loopRequest(loopTurn(6), loopState, "strong-m"), { modelRegistry: registry });
-eq("a strong-sticky turn skips the loop check", current.calls, 0);
+eq("a strong-sticky turn with no frontier skips the loop check", current.calls, 0);
 eq("strong-sticky stays on strong", lr.model.provider + "/" + lr.model.id, "testprov/strong-m");
+
+// With a frontier tier the same turn does consult the gate: a looping verdict
+// promotes strong → frontier, a progressing verdict keeps strong, an outage
+// fails open to strong, and a spent budget leaves nothing to promote to.
+const frontierGate = await loadExtension("cfg-loop-frontier", { loopGate: LOOP_GATE, frontier: { model: "testprov/frontier-m" } });
+const strongLoopState = { ...loopState, model: "testprov/strong-m" };
+current = { calls: 0, body: loopBody };
+lr = await frontierGate.route(loopRequest(loopTurn(6), strongLoopState, "strong-m"), { modelRegistry: registry });
+eq("a looping strong turn promotes to the frontier", routedTo(lr), "testprov/frontier-m");
+eq("the frontier loopGate asks one progress question", current.calls, 1);
+const frontierLoopEntry = await waitForLogNote("log-cfg-loop-frontier.jsonl", "loopGate escalated");
+eq("the frontier loopGate logs the frontier target", frontierLoopEntry?.routed, "testprov/frontier-m");
+
+current = { calls: 0, body: keepLoopBody };
+lr = await frontierGate.route(loopRequest(loopTurn(6), strongLoopState, "strong-m"), { modelRegistry: registry });
+eq("a progressing strong turn stays on strong", routedTo(lr), "testprov/strong-m");
+eq("a progressing strong turn still records the check", lr.state.lastLoopCheckAt, 6);
+
+current = { calls: 0, error: new Error("connection refused") };
+lr = await frontierGate.route(loopRequest(loopTurn(6), strongLoopState, "strong-m"), { modelRegistry: registry });
+eq("a strong loopGate outage fails open to strong", routedTo(lr), "testprov/strong-m");
+
+seedFrontierLog(150, 0, thisMonth, "log-cfg-loop-frontier.jsonl");
+current = { calls: 0, body: loopBody };
+lr = await frontierGate.route(loopRequest(loopTurn(6), strongLoopState, "strong-m"), { modelRegistry: registry });
+eq("a capped strong turn stays on strong", routedTo(lr), "testprov/strong-m");
+eq("a capped strong turn asks no classifier", current.calls, 0);
 
 // Back-compat: no loopGate block keeps today's behavior on the same shape.
 current = { calls: 0, body: loopBody };
@@ -751,6 +816,30 @@ current = { calls: 0, body: pivotBody(0.1, 0.1) };
 sr = await stickyExt.route(stickyRequest(stickyTurn, stickyState("testprov/researcher-m"), "max"), { modelRegistry: registry });
 eq("an escalated level ignores stickySession", sr.model.provider + "/" + sr.model.id, "testprov/strong-m");
 eq("escalated level with stickySession makes no call", current.calls, 0);
+
+// The frontier is never keepable: a frontier-sticky turn asks no pivot question
+// and routes by the fresh verdict instead of pinning an aborted burn.
+const stickyFrontier = await loadExtension("cfg-sticky-frontier", {
+	stickySession: { enabled: true, pivotThreshold: 0.6 },
+	frontier: { model: "testprov/frontier-m" },
+});
+current = { calls: 0, body: pivotBody(0.1, 0.01) };
+sr = await stickyFrontier.route(stickyRequest(stickyTurn, stickyState("testprov/frontier-m")), { modelRegistry: registry });
+eq("a frontier-sticky turn is not kept", routedTo(sr), "testprov/workhorse-m");
+eq("a frontier-sticky turn asks no pivot question", current.sent.questions.pivot === undefined, true);
+
+// Steering does not inherit a frontier state either: the router classifies and
+// routes by the verdict rather than re-sending to the frontier.
+const steeringTurn = [
+	{ role: "user", content: "refactor the parser" },
+	{ role: "assistant", content: "a" },
+	{ role: "toolResult", content: "r" },
+	{ role: "user", content: "try harder" },
+];
+current = { calls: 0, body: pivotBody(0.1, 0.01) };
+sr = await stickyFrontier.route(stickyRequest(steeringTurn, stickyState("testprov/frontier-m")), { modelRegistry: registry });
+eq("steering off a frontier state is not re-routed to the frontier", routedTo(sr), "testprov/workhorse-m");
+eq("steering off a frontier state asks the classifier", current.calls, 1);
 
 // --- `high` classifies: it only sets the default branch ---
 current = { calls: 0, body: scenarios.plainAnswer.body };
@@ -888,11 +977,10 @@ eq("a plain fresh turn omits pPivot and stickyKept", plainFreshEntry !== null &&
 eq("a plain fresh turn logs numeric latencyMs", typeof plainFreshEntry?.latencyMs, "number");
 
 // --- Task 2: stateless identical-failed-tool-call escalation ---
-const IDENT_GATE = { enabled: true, afterRequests: 5, afterErrors: 2, threshold: 0.7, cooldownRequests: 3 };
+const IDENT_GATE = LOOP_GATE;
 const identExt = await loadExtension("cfg-ident", { loopGate: IDENT_GATE }); // identicalErrorLimit defaults to 2
 const call = (id, args) => ({ type: "toolCall", id, name: "bash", arguments: args });
 const toolMsg = (id, isError, content = "boom") => ({ role: "toolResult", toolCallId: id, toolName: "bash", content, isError });
-const keepLoopBody = { answers: { progress: { type: "choice", choice: "progressing", probabilities: { progressing: 0.9, looping: 0.1 }, confidence: 0.9 } } };
 // Two consecutive identical failed bash calls — same arguments, different key order.
 const identTurn = [
 	{ role: "user", content: "run the tests" },
@@ -915,6 +1003,51 @@ eq("identical escalation logs toolErrors", identEntry?.toolErrors, 2);
 eq("identical escalation logs the target", identEntry?.routed, "testprov/strong-m");
 eq("identical escalation logs source state", identEntry?.source, "state");
 eq("identical escalation logs a note", typeof identEntry?.note, "string");
+
+// A strong-sticky turn used to skip this rung; with a frontier tier it is
+// promoted, and a spent budget leaves it on strong with no event at all.
+const identFrontierExt = await loadExtension("cfg-ident-frontier", { loopGate: IDENT_GATE, frontier: { model: "testprov/frontier-m" } });
+const strongIdentState = { ...loopState, model: "testprov/strong-m" };
+current = { calls: 0, body: keepLoopBody };
+ir = await identFrontierExt.route(loopRequest(identTurn, strongIdentState, "strong-m"), { modelRegistry: registry });
+eq("identical failed calls promote a strong turn to the frontier", routedTo(ir), "testprov/frontier-m");
+eq("frontier identical escalation makes zero classifier calls", current.calls, 0);
+const identFrontierEntry = await waitForLogEntry("log-cfg-ident-frontier.jsonl", (e) => e?.event === "identical_error_escalation");
+eq("frontier identical escalation logs the routed model", identFrontierEntry?.routed, "testprov/frontier-m");
+
+const identCappedExt = await loadExtension("cfg-ident-frontiercap", { loopGate: IDENT_GATE, frontier: { model: "testprov/frontier-m" } });
+seedFrontierLog(150, 0, thisMonth, "log-cfg-ident-frontiercap.jsonl");
+current = { calls: 0, body: keepLoopBody };
+ir = await identCappedExt.route(loopRequest(identTurn, strongIdentState, "strong-m"), { modelRegistry: registry });
+eq("a capped strong identical escalation stays on strong", routedTo(ir), "testprov/strong-m");
+eq("a capped strong identical escalation logs no event", (await readLogLines("log-cfg-ident-frontiercap.jsonl")).some((e) => e?.event === "identical_error_escalation"), false);
+eq("a capped strong identical escalation asks no classifier", current.calls, 0);
+
+// Post-hop no-bounce (2026-12-16): after a workhorse→strong hop the guards see
+// only the strong segment, so the workhorse-era failure storm in the same
+// window cannot bounce the first strong continuations into the frontier.
+const hopTurn = (strongAnswers, strongFails) => {
+	const messages = [{ role: "user", content: "watch the release" }];
+	for (const id of ["call_1", "call_2", "call_3"]) {
+		messages.push({ role: "assistant", content: [call(id, { command: "gh run watch" })], provider: "testprov", model: "workhorse-m" }, toolMsg(id, true));
+	}
+	for (let i = 0; i < strongAnswers; i++) {
+		messages.push({ role: "assistant", content: [call(`call_s${i}`, { command: "gh run watch" })], provider: "testprov", model: "strong-m" }, toolMsg(`call_s${i}`, i < strongFails));
+	}
+	return messages;
+};
+const hopExt = await loadExtension("cfg-hop", { loopGate: IDENT_GATE, frontier: { model: "testprov/frontier-m" } });
+current = { calls: 0, body: keepLoopBody };
+ir = await hopExt.route(loopRequest(hopTurn(1, 0), strongIdentState, "strong-m"), { modelRegistry: registry });
+eq("a strong continuation after the hop stays on strong", routedTo(ir), "testprov/strong-m");
+eq("a strong continuation after the hop logs no identical event", (await readLogLines("log-cfg-hop.jsonl")).some((e) => e?.event === "identical_error_escalation"), false);
+
+// The hop's very first strong answer, still one failed call of its own: the
+// strong segment holds a single failure, below the limit of 2.
+current = { calls: 0, body: keepLoopBody };
+ir = await hopExt.route(loopRequest(hopTurn(1, 1), strongIdentState, "strong-m"), { modelRegistry: registry });
+eq("the hop's first strong answer stays on strong", routedTo(ir), "testprov/strong-m");
+eq("the hop's first strong answer logs no identical event", (await readLogLines("log-cfg-hop.jsonl")).some((e) => e?.event === "identical_error_escalation"), false);
 
 // Different arguments to the same tool do not trigger it; the loop check runs as before.
 const identDiffExt = await loadExtension("cfg-identdiff", { loopGate: IDENT_GATE });
