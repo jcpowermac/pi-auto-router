@@ -1498,6 +1498,9 @@ export default function (pi: ExtensionAPI) {
 				// can still be stuck — repeated tool errors or an oscillating trace. One
 				// bounded classifier check escalates it to the strong model; a missing
 				// or "progressing" verdict fails open to the sticky model.
+				// The trace is segment-scoped like the counts: pre-hop workhorse polls must not
+				// read as a strong-model loop.
+
 				const loopGate = CONFIG!.loopGate;
 				const errors = toolErrorsThisTurn(request.messages);
 				// After a workhorse→strong hop the symptom guards count only the strong
@@ -1542,7 +1545,7 @@ export default function (pi: ExtensionAPI) {
 					const loopTarget = oneRungUp(stickyFull);
 					const lastCheck = request.state?.lastLoopCheckAt;
 					if (loopTarget && (lastCheck === undefined || answers - lastCheck >= loopGate.cooldownRequests)) {
-						const { pLooping, latencyMs } = await classifyLoop(recentTurnTrace(request.messages), request.signal, ctx);
+						const { pLooping, latencyMs } = await classifyLoop(recentTurnTrace(segment), request.signal, ctx);
 						// A dedicated calibration line for every check — keep and error
 						// verdicts included. No `routed` field, so frontier spend counting
 						// (frontierRequestsThisMonth) ignores it automatically.
