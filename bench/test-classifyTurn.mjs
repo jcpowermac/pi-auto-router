@@ -511,6 +511,29 @@ current = scenarios.researchAnswer;
 r = await routeVia(struggleModule, [...auditorHistory, ...struggleHistory([35, 18])]);
 eq("long auditor turns do not shadow a struggling researcher", r.routed, "testprov/strong-m");
 
+// Runtime shape: assistant messages carry a bare `model` id plus a `provider`,
+// so the full id has to be rebuilt before it can match a prefixed config id.
+// With bare ids compared directly the exclusion and the call-site `===` both
+// miss, and this memory never fires in production.
+const runtimeHistory = (turnSizes, model) => {
+	const messages = [];
+	for (const answers of turnSizes) {
+		messages.push({ role: "user", content: "release task" });
+		for (let i = 0; i < answers; i++) messages.push({ role: "assistant", content: "a", provider: "testprov", model }, { role: "toolResult", content: "r" });
+	}
+	messages.push({ role: "user", content: "now fix the flaky test" });
+	return messages;
+};
+const runtimeStruggle = await loadExtension("cfg14", { frontier: { model: "testprov/frontier-m", afterRequests: 50 } });
+current = scenarios.plainAnswer;
+r = await routeVia(runtimeStruggle, runtimeHistory([18, 18], "workhorse-m"));
+eq("bare-id long turns promote the fresh workhorse turn to strong", r.routed, "testprov/strong-m");
+eq("bare-id struggle promotion logs the rebuilt full id", (await waitForLogNote("log-cfg14.jsonl", "session struggle memory"))?.note, "session struggle memory: 2 long turns on testprov/workhorse-m");
+
+current = scenarios.plainAnswer;
+r = await routeVia(runtimeStruggle, runtimeHistory([18, 18], "auditor-m"));
+eq("bare-id auditor turns never promote", r.routed, "testprov/workhorse-m");
+
 // Post-12/18 shape: the struggled model IS strong, so the promotion is a
 // deliberate no-op — no same-model hop, no note.
 current = scenarios.plainAnswer;
