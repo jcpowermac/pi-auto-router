@@ -772,11 +772,15 @@ function frontierRequestsThisMonth(logFile: string, frontierModel: string): numb
  * Rungs are evaluated frontier-first, each on its own threshold, and a rung
  * whose target is already the sticky model is skipped — configs may set
  * workhorse == strong, so a long turn must not no-op-hop to its own model.
- * The frontier rung also needs budget left this month (rule 3); when the cap
- * blocks it, `capped` lets the caller record the note once per turn. */
+ * The frontier rung counts strong-model answers in this turn only
+ * (`strongAnswers`), not all answers: cheap poll loops must never promote
+ * into the frontier. The frontier rung also needs budget left this month
+ * (rule 3); when the cap blocks it, `capped` lets the caller record the note
+ * once per turn. */
 function escalationTarget(
 	stickyFull: string,
 	answers: number,
+	strongAnswers: number,
 	reason: string,
 	capNoted: boolean,
 	sid?: string,
@@ -784,7 +788,7 @@ function escalationTarget(
 	if (stickyFull === CONFIG!.models.auditor) return { target: null, capped: false }; // long judge turns are normal
 	let capped = false;
 	const frontier = CONFIG!.frontier;
-	if (frontier && frontier.afterRequests > 0 && stickyFull !== frontier.model && answers >= frontier.afterRequests) {
+	if (frontier && frontier.afterRequests > 0 && stickyFull !== frontier.model && strongAnswers >= frontier.afterRequests) {
 		const maxRequestsPerMonth = Math.floor(frontier.budgetUsd / frontier.assumedCostPerRequestUsd);
 		if (frontierRequestsThisMonth(CONFIG!.logFile, frontier.model) < maxRequestsPerMonth) return { target: frontier.model, capped: false };
 		capped = true;
@@ -879,7 +883,8 @@ export default function (pi: ExtensionAPI) {
 				// endless turn. Past the switch, sticky keeps the turn there.
 				const stickyFull = sticky.model.provider + "/" + sticky.model.id;
 				const answers = answersThisTurn(request.messages);
-				const { target, capped } = escalationTarget(stickyFull, answers, request.reason, request.state?.frontierCapNoted === true, sid);
+				const strongAnswers = strongAnswersThisTurn(request.messages);
+				const { target, capped } = escalationTarget(stickyFull, answers, strongAnswers, request.reason, request.state?.frontierCapNoted === true, sid);
 				// Record the cap once per turn so a capped marathon does not re-log it
 				// on every request; the fall-through itself is unchanged.
 				const cappedState = capped && request.state && !request.state.frontierCapNoted ? { ...request.state, frontierCapNoted: true } : request.state;
