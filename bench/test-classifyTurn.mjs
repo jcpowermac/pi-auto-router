@@ -671,6 +671,9 @@ const loopTurn = (answers, errors = 0) => {
 	for (let i = 0; i < errors; i++) messages.push({ role: "assistant", content: "a" }, { role: "toolResult", content: "boom", isError: true });
 	return messages;
 };
+// Strong-sticky cases need the answers and failures to be the strong model's own:
+// the guards count only the segment strong actually produced.
+const asStrong = (messages) => messages.map((m) => (m.role === "assistant" ? { ...m, provider: "testprov", model: "strong-m" } : m));
 const loopRequest = (messages, state, prevId = "workhorse-m") => ({
 	reason: "continuation", thinkingLevel: "low", messages, signal: undefined, state,
 	previous: { model: { provider: "testprov", id: prevId }, thinkingLevel: "low" },
@@ -718,7 +721,7 @@ eq("a looping error turn escalates", lr.model.provider + "/" + lr.model.id, "tes
 // A strong-sticky turn with no frontier tier has nowhere to go: the gate is
 // skipped without a classifier call.
 current = { calls: 0, body: loopBody };
-lr = await loopGateExt.route(loopRequest(loopTurn(6), loopState, "strong-m"), { modelRegistry: registry });
+lr = await loopGateExt.route(loopRequest(asStrong(loopTurn(6)), loopState, "strong-m"), { modelRegistry: registry });
 eq("a strong-sticky turn with no frontier skips the loop check", current.calls, 0);
 eq("strong-sticky stays on strong", lr.model.provider + "/" + lr.model.id, "testprov/strong-m");
 
@@ -728,24 +731,24 @@ eq("strong-sticky stays on strong", lr.model.provider + "/" + lr.model.id, "test
 const frontierGate = await loadExtension("cfg-loop-frontier", { loopGate: LOOP_GATE, frontier: { model: "testprov/frontier-m" } });
 const strongLoopState = { ...loopState, model: "testprov/strong-m" };
 current = { calls: 0, body: loopBody };
-lr = await frontierGate.route(loopRequest(loopTurn(6), strongLoopState, "strong-m"), { modelRegistry: registry });
+lr = await frontierGate.route(loopRequest(asStrong(loopTurn(6)), strongLoopState, "strong-m"), { modelRegistry: registry });
 eq("a looping strong turn promotes to the frontier", routedTo(lr), "testprov/frontier-m");
 eq("the frontier loopGate asks one progress question", current.calls, 1);
 const frontierLoopEntry = await waitForLogNote("log-cfg-loop-frontier.jsonl", "loopGate escalated");
 eq("the frontier loopGate logs the frontier target", frontierLoopEntry?.routed, "testprov/frontier-m");
 
 current = { calls: 0, body: keepLoopBody };
-lr = await frontierGate.route(loopRequest(loopTurn(6), strongLoopState, "strong-m"), { modelRegistry: registry });
+lr = await frontierGate.route(loopRequest(asStrong(loopTurn(6)), strongLoopState, "strong-m"), { modelRegistry: registry });
 eq("a progressing strong turn stays on strong", routedTo(lr), "testprov/strong-m");
 eq("a progressing strong turn still records the check", lr.state.lastLoopCheckAt, 6);
 
 current = { calls: 0, error: new Error("connection refused") };
-lr = await frontierGate.route(loopRequest(loopTurn(6), strongLoopState, "strong-m"), { modelRegistry: registry });
+lr = await frontierGate.route(loopRequest(asStrong(loopTurn(6)), strongLoopState, "strong-m"), { modelRegistry: registry });
 eq("a strong loopGate outage fails open to strong", routedTo(lr), "testprov/strong-m");
 
 seedFrontierLog(150, 0, thisMonth, "log-cfg-loop-frontier.jsonl");
 current = { calls: 0, body: loopBody };
-lr = await frontierGate.route(loopRequest(loopTurn(6), strongLoopState, "strong-m"), { modelRegistry: registry });
+lr = await frontierGate.route(loopRequest(asStrong(loopTurn(6)), strongLoopState, "strong-m"), { modelRegistry: registry });
 eq("a capped strong turn stays on strong", routedTo(lr), "testprov/strong-m");
 eq("a capped strong turn asks no classifier", current.calls, 0);
 
@@ -1009,7 +1012,7 @@ eq("identical escalation logs a note", typeof identEntry?.note, "string");
 const identFrontierExt = await loadExtension("cfg-ident-frontier", { loopGate: IDENT_GATE, frontier: { model: "testprov/frontier-m" } });
 const strongIdentState = { ...loopState, model: "testprov/strong-m" };
 current = { calls: 0, body: keepLoopBody };
-ir = await identFrontierExt.route(loopRequest(identTurn, strongIdentState, "strong-m"), { modelRegistry: registry });
+ir = await identFrontierExt.route(loopRequest(asStrong(identTurn), strongIdentState, "strong-m"), { modelRegistry: registry });
 eq("identical failed calls promote a strong turn to the frontier", routedTo(ir), "testprov/frontier-m");
 eq("frontier identical escalation makes zero classifier calls", current.calls, 0);
 const identFrontierEntry = await waitForLogEntry("log-cfg-ident-frontier.jsonl", (e) => e?.event === "identical_error_escalation");
@@ -1018,7 +1021,7 @@ eq("frontier identical escalation logs the routed model", identFrontierEntry?.ro
 const identCappedExt = await loadExtension("cfg-ident-frontiercap", { loopGate: IDENT_GATE, frontier: { model: "testprov/frontier-m" } });
 seedFrontierLog(150, 0, thisMonth, "log-cfg-ident-frontiercap.jsonl");
 current = { calls: 0, body: keepLoopBody };
-ir = await identCappedExt.route(loopRequest(identTurn, strongIdentState, "strong-m"), { modelRegistry: registry });
+ir = await identCappedExt.route(loopRequest(asStrong(identTurn), strongIdentState, "strong-m"), { modelRegistry: registry });
 eq("a capped strong identical escalation stays on strong", routedTo(ir), "testprov/strong-m");
 eq("a capped strong identical escalation logs no event", (await readLogLines("log-cfg-ident-frontiercap.jsonl")).some((e) => e?.event === "identical_error_escalation"), false);
 eq("a capped strong identical escalation asks no classifier", current.calls, 0);
@@ -1048,6 +1051,15 @@ current = { calls: 0, body: keepLoopBody };
 ir = await hopExt.route(loopRequest(hopTurn(1, 1), strongIdentState, "strong-m"), { modelRegistry: registry });
 eq("the hop's first strong answer stays on strong", routedTo(ir), "testprov/strong-m");
 eq("the hop's first strong answer logs no identical event", (await readLogLines("log-cfg-hop.jsonl")).some((e) => e?.event === "identical_error_escalation"), false);
+
+// The continuation that follows the hop, before strong has answered at all: the
+// window still holds only the workhorse's identical failures, and those are not
+// strong-model evidence — the strong model must earn its segment first.
+current = { calls: 0, body: keepLoopBody };
+ir = await hopExt.route(loopRequest(hopTurn(0, 0), strongIdentState, "strong-m"), { modelRegistry: registry });
+eq("the pre-answer strong continuation after the hop stays on strong", routedTo(ir), "testprov/strong-m");
+eq("the pre-answer strong continuation after the hop logs no identical event", (await readLogLines("log-cfg-hop.jsonl")).some((e) => e?.event === "identical_error_escalation"), false);
+eq("the pre-answer strong continuation after the hop makes zero classifier calls", current.calls, 0);
 
 // Different arguments to the same tool do not trigger it; the loop check runs as before.
 const identDiffExt = await loadExtension("cfg-identdiff", { loopGate: IDENT_GATE });

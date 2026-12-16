@@ -388,14 +388,15 @@ function strongAnswersThisTurn(messages: readonly Message[]): number {
 /** First assistant message of this turn's strong-model segment. After a
  * workhorse→strong hop the guards must count only what the strong model did:
  * re-counting the workhorse's answers and failed calls would bounce the first
- * strong continuation straight into the frontier. Falls back to the turn start
- * when strong has not answered yet. */
+ * strong continuation straight into the frontier. Before the strong model has
+ * answered, the segment is empty (messages.length): the workhorse's failures in
+ * the hop window are not strong-model evidence, so strong must earn its
+ * segment or the first continuation after the hop escalates in 0 ms. */
 function strongSegmentStart(messages: readonly Message[]): number {
-	const start = lastUserIndex(messages) + 1;
-	for (let i = start; i < messages.length; i++) {
+	for (let i = lastUserIndex(messages) + 1; i < messages.length; i++) {
 		if (fullModelId(messages[i]) === CONFIG!.models.strong) return i;
 	}
-	return start;
+	return messages.length;
 }
 
 /** Text of the second-most-recent user message — the previous turn's prompt,
