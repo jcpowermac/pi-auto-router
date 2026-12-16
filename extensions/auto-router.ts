@@ -385,6 +385,19 @@ function strongAnswersThisTurn(messages: readonly Message[]): number {
 	return count;
 }
 
+/** First assistant message of this turn's strong-model segment. After a
+ * workhorse→strong hop the guards must count only what the strong model did:
+ * re-counting the workhorse's answers and failed calls would bounce the first
+ * strong continuation straight into the frontier. Falls back to the turn start
+ * when strong has not answered yet. */
+function strongSegmentStart(messages: readonly Message[]): number {
+	const start = lastUserIndex(messages) + 1;
+	for (let i = start; i < messages.length; i++) {
+		if (fullModelId(messages[i]) === CONFIG!.models.strong) return i;
+	}
+	return start;
+}
+
 /** Text of the second-most-recent user message — the previous turn's prompt,
  * for the stickySession topic-pivot question. */
 function previousUserText(messages: readonly Message[]): string {
@@ -768,6 +781,13 @@ function frontierRequestsThisMonth(logFile: string, frontierModel: string): numb
 	return count;
 }
 
+/** Whether this month's frontier budget has room for one more route. */
+function frontierBudgetLeft(): boolean {
+	const frontier = CONFIG!.frontier;
+	if (!frontier) return false;
+	return frontierRequestsThisMonth(CONFIG!.logFile, frontier.model) < Math.floor(frontier.budgetUsd / frontier.assumedCostPerRequestUsd);
+}
+
 /** The model a long turn should switch to, or null to stay sticky.
  * Rungs are evaluated frontier-first, each on its own threshold, and a rung
  * whose target is already the sticky model is skipped — configs may set
@@ -789,8 +809,7 @@ function escalationTarget(
 	let capped = false;
 	const frontier = CONFIG!.frontier;
 	if (frontier && frontier.afterRequests > 0 && stickyFull !== frontier.model && strongAnswers >= frontier.afterRequests) {
-		const maxRequestsPerMonth = Math.floor(frontier.budgetUsd / frontier.assumedCostPerRequestUsd);
-		if (frontierRequestsThisMonth(CONFIG!.logFile, frontier.model) < maxRequestsPerMonth) return { target: frontier.model, capped: false };
+		if (frontierBudgetLeft()) return { target: frontier.model, capped: false };
 		capped = true;
 		if (!capNoted) log({ ...(sid ? { sessionId: sid } : {}), reason, source: "state", note: "frontier budget cap reached" });
 	}
@@ -801,6 +820,15 @@ function escalationTarget(
 		answers >= CONFIG!.escalateAfterRequests
 	) return { target: CONFIG!.models.strong, capped };
 	return { target: null, capped };
+}
+
+/** The next rung a symptom guard may promote to: workhorse/researcher →
+ * strong, strong → frontier while the monthly budget lasts. Null when the
+ * sticky model is already frontier/auditor or there is nowhere to go. */
+function oneRungUp(current: string): string | null {
+	if (current !== CONFIG!.models.strong && current !== CONFIG!.frontier?.model && current !== CONFIG!.models.auditor) return CONFIG!.models.strong;
+	if (current === CONFIG!.models.strong && CONFIG!.frontier && frontierBudgetLeft()) return CONFIG!.frontier.model;
+	return null;
 }
 
 function shortModel(full: string): string {
@@ -889,7 +917,8 @@ export default function (pi: ExtensionAPI) {
 				// on every request; the fall-through itself is unchanged.
 				const cappedState = capped && request.state && !request.state.frontierCapNoted ? { ...request.state, frontierCapNoted: true } : request.state;
 				if (target) {
-					const threshold = CONFIG.frontier && target === CONFIG.frontier.model ? CONFIG.frontier.afterRequests : CONFIG.escalateAfterRequests;
+					const frontierTarget = target === CONFIG.frontier?.model;
+					const threshold = frontierTarget ? CONFIG.frontier!.afterRequests : CONFIG.escalateAfterRequests;
 					log({
 						...(sid ? { sessionId: sid } : {}),
 						reason: request.reason,
@@ -897,7 +926,7 @@ export default function (pi: ExtensionAPI) {
 						routed: target,
 						answers,
 						toolErrors: toolErrorsThisTurn(request.messages),
-						note: `turn hit ${answers} requests on ${stickyFull}; escalating to ${target} (threshold ${threshold})`,
+						note: `turn hit ${frontierTarget ? strongAnswers : answers} requests on ${stickyFull}; escalating to ${target} (threshold ${threshold})`,
 					});
 					// Carry the switch into state: a steering message after the flip
 					// reuses state.model and must stay on the escalated model.
@@ -910,43 +939,44 @@ export default function (pi: ExtensionAPI) {
 				// or "progressing" verdict fails open to the sticky model.
 				const loopGate = CONFIG!.loopGate;
 				const errors = toolErrorsThisTurn(request.messages);
+				// After a workhorse→strong hop the symptom guards count only the strong
+				// segment, so the workhorse's earlier answers and failures cannot bounce
+				// the first strong continuation onward.
+				const segment = stickyFull === CONFIG!.models.strong ? request.messages.slice(strongSegmentStart(request.messages)) : request.messages;
+				const segAnswers = answersThisTurn(segment);
+				const segErrors = toolErrorsThisTurn(segment);
 				// Identical failed tool calls are a deterministic loop: the model already
 				// retried the exact same call and got the exact same error, so escalate
 				// now — 0 ms, no classifier call — before the bounded loop check.
 				const identical =
 					loopGate &&
 					loopGate.identicalErrorLimit > 0 &&
-					stickyFull !== CONFIG!.models.strong &&
 					stickyFull !== CONFIG!.frontier?.model &&
 					stickyFull !== CONFIG!.models.auditor
-					? repeatedFailedToolCall(request.messages, loopGate.identicalErrorLimit)
-					: null;
-				if (identical) {
+						? repeatedFailedToolCall(segment, loopGate.identicalErrorLimit)
+						: null;
+				const identicalTarget = identical ? oneRungUp(stickyFull) : null;
+				if (identical && identicalTarget) {
 					const match = identical;
 					log({
 						...(sid ? { sessionId: sid } : {}),
 						reason: request.reason,
 						source: "state",
-						routed: CONFIG!.models.strong,
+						routed: identicalTarget,
 						event: "identical_error_escalation",
 						toolName: match.toolName,
 						repeatCount: match.count,
 						answers,
 						toolErrors: errors,
-						note: `${match.count} identical failed ${match.toolName} calls; escalating to ${CONFIG!.models.strong}`,
+						note: `${match.count} identical failed ${match.toolName} calls; escalating to ${identicalTarget}`,
 					});
 					const identicalState: RouterState = request.state
-						? { ...request.state, model: CONFIG!.models.strong }
-						: { pComplex: null, pResearch: null, pJudgment: null, model: CONFIG!.models.strong, source: "state" };
-					return routeTo(request, ctx, CONFIG!.models.strong, identicalState, sticky.thinkingLevel ?? request.thinkingLevel);
+						? { ...request.state, model: identicalTarget }
+						: { pComplex: null, pResearch: null, pJudgment: null, model: identicalTarget, source: "state" };
+					return routeTo(request, ctx, identicalTarget, identicalState, sticky.thinkingLevel ?? request.thinkingLevel);
 				}
-				if (
-					loopGate &&
-					stickyFull !== CONFIG!.models.strong &&
-					stickyFull !== CONFIG!.frontier?.model &&
-					stickyFull !== CONFIG!.models.auditor &&
-					(answers >= loopGate.afterRequests || errors >= loopGate.afterErrors)
-				) {
+				const loopTarget = loopGate ? oneRungUp(stickyFull) : null;
+				if (loopGate && loopTarget && (segAnswers >= loopGate.afterRequests || segErrors >= loopGate.afterErrors)) {
 					const lastCheck = request.state?.lastLoopCheckAt;
 					if (lastCheck === undefined || answers - lastCheck >= loopGate.cooldownRequests) {
 						const { pLooping, latencyMs } = await classifyLoop(recentTurnTrace(request.messages), request.signal, ctx);
@@ -971,12 +1001,12 @@ export default function (pi: ExtensionAPI) {
 								...(sid ? { sessionId: sid } : {}),
 								reason: request.reason,
 								source: "state",
-								routed: CONFIG!.models.strong,
+								routed: loopTarget,
 								answers,
 								toolErrors: errors,
 								note: `loopGate escalated (pLooping=${pLooping})`,
 							});
-							return routeTo(request, ctx, CONFIG!.models.strong, { ...loopState, model: CONFIG!.models.strong }, sticky.thinkingLevel ?? request.thinkingLevel);
+							return routeTo(request, ctx, loopTarget, { ...loopState, model: loopTarget }, sticky.thinkingLevel ?? request.thinkingLevel);
 						}
 						return routeTo(request, ctx, stickyFull, loopState, sticky.thinkingLevel ?? request.thinkingLevel);
 					}
