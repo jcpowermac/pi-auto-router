@@ -635,10 +635,12 @@ async function classifyTurnVerdict(request: RouterRequest, prompt: string): Prom
 	// stickySession: a follow-up prompt with a previous model to keep gets the
 	// pivot question answered in the same pass — no extra call. Escalated
 	// levels never ask the pivot: `max`/`xhigh` short-circuit, and `high` must
-	// not be pinned to the previous turn's model.
+	// not be pinned to the previous turn's model. The frontier is never
+	// keepable, so asking the pivot for it would spend an answer for nothing.
 	const prevText =
 		CONFIG!.stickySession?.enabled === true &&
 		request.state?.model !== undefined &&
+		request.state.model !== CONFIG!.frontier?.model &&
 		!["high", "max", "xhigh"].includes(request.thinkingLevel)
 			? previousUserText(request.messages)
 			: "";
@@ -1020,8 +1022,10 @@ export default function (pi: ExtensionAPI) {
 				return routeTo(request, ctx, stickyFull, cappedState, sticky.thinkingLevel ?? request.thinkingLevel);
 			}
 			// Steering mid-turn: reuse the turn's stored decision instead of paying
-			// another classification. Falls through when no state exists yet.
-			if (isSteering(request.messages) && request.state?.model) {
+			// another classification. Falls through when no state exists yet, and
+			// when the stored model is the frontier — an aborted frontier turn is
+			// not contagious to the next user message.
+			if (isSteering(request.messages) && request.state?.model && request.state.model !== CONFIG.frontier?.model) {
 				log({ ...(sid ? { sessionId: sid } : {}), reason: request.reason, source: "state", routed: request.state.model, pComplex: request.state.pComplex, pResearch: request.state.pResearch, pJudgment: request.state.pJudgment });
 				return routeTo(request, ctx, request.state.model);
 			}
@@ -1085,10 +1089,12 @@ export default function (pi: ExtensionAPI) {
 				// stickySession: a follow-up the classifier says is on the same task
 				// keeps the previous turn's model — the prompt cache is worth more
 				// than a marginal verdict change. A complex verdict only overrides
-				// the keep when the kept model is the workhorse.
+				// the keep when the kept model is the workhorse. The frontier is
+				// never kept: a burn must be re-earned, never inherited.
 				kept =
 					CONFIG.stickySession !== undefined &&
 					request.state?.model !== undefined &&
+					request.state.model !== CONFIG.frontier?.model &&
 					verdict.pPivot !== undefined &&
 					verdict.pPivot < CONFIG.stickySession.pivotThreshold &&
 					!(verdict.pComplex >= CONFIG.threshold && request.state.model === CONFIG.models.workhorse);
