@@ -975,10 +975,12 @@ export default function (pi: ExtensionAPI) {
 						: { pComplex: null, pResearch: null, pJudgment: null, model: identicalTarget, source: "state" };
 					return routeTo(request, ctx, identicalTarget, identicalState, sticky.thinkingLevel ?? request.thinkingLevel);
 				}
-				const loopTarget = loopGate ? oneRungUp(stickyFull) : null;
-				if (loopGate && loopTarget && (segAnswers >= loopGate.afterRequests || segErrors >= loopGate.afterErrors)) {
+				// Resolved after the threshold check on purpose: a turn that does not
+				// qualify must not pay the budget log read oneRungUp performs.
+				if (loopGate && (segAnswers >= loopGate.afterRequests || segErrors >= loopGate.afterErrors)) {
+					const loopTarget = oneRungUp(stickyFull);
 					const lastCheck = request.state?.lastLoopCheckAt;
-					if (lastCheck === undefined || answers - lastCheck >= loopGate.cooldownRequests) {
+					if (loopTarget && (lastCheck === undefined || answers - lastCheck >= loopGate.cooldownRequests)) {
 						const { pLooping, latencyMs } = await classifyLoop(recentTurnTrace(request.messages), request.signal, ctx);
 						// A dedicated calibration line for every check — keep and error
 						// verdicts included. No `routed` field, so frontier spend counting
@@ -996,17 +998,21 @@ export default function (pi: ExtensionAPI) {
 						const loopState: RouterState = cappedState
 							? { ...cappedState, lastLoopCheckAt: answers }
 							: { pComplex: null, pResearch: null, pJudgment: null, model: stickyFull, source: "state", lastLoopCheckAt: answers };
-						if (pLooping !== null && pLooping >= loopGate.threshold) {
+						// Re-resolve at firing time: the classify await is long enough for a
+						// concurrent session to spend the last frontier slot, and the rung
+						// must not fire past the monthly cap.
+						const fireTarget = pLooping !== null && pLooping >= loopGate.threshold ? oneRungUp(stickyFull) : null;
+						if (fireTarget) {
 							log({
 								...(sid ? { sessionId: sid } : {}),
 								reason: request.reason,
 								source: "state",
-								routed: loopTarget,
+								routed: fireTarget,
 								answers,
 								toolErrors: errors,
 								note: `loopGate escalated (pLooping=${pLooping})`,
 							});
-							return routeTo(request, ctx, loopTarget, { ...loopState, model: loopTarget }, sticky.thinkingLevel ?? request.thinkingLevel);
+							return routeTo(request, ctx, fireTarget, { ...loopState, model: fireTarget }, sticky.thinkingLevel ?? request.thinkingLevel);
 						}
 						return routeTo(request, ctx, stickyFull, loopState, sticky.thinkingLevel ?? request.thinkingLevel);
 					}
