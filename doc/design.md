@@ -1541,7 +1541,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				// Resolved after the threshold check on purpose: a turn that does not
 				// qualify must not pay the budget log read oneRungUp performs.
-				if (loopGate && (segAnswers >= loopGate.afterRequests || segErrors >= loopGate.afterErrors)) {
+				if (loopGate && ((loopGate.afterRequests > 0 && segAnswers >= loopGate.afterRequests) || (loopGate.afterErrors > 0 && segErrors >= loopGate.afterErrors))) {
 					const loopTarget = oneRungUp(stickyFull);
 					const lastCheck = request.state?.lastLoopCheckAt;
 					if (loopTarget && (lastCheck === undefined || answers - lastCheck >= loopGate.cooldownRequests)) {
