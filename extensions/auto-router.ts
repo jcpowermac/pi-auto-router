@@ -365,6 +365,26 @@ function answersThisTurn(messages: readonly Message[]): number {
 	return count;
 }
 
+/** Full provider/model-id at route time: bare `model` plus `provider` when
+ * present; already-prefixed strings pass through. */
+function fullModelId(m: Message): string | undefined {
+	if (m.role !== "assistant") return undefined;
+	const provider = m.provider;
+	return provider && !m.model.startsWith(provider + "/") ? `${provider}/${m.model}` : m.model;
+}
+
+/** Answers this turn from the strong model only — the struggle signal for
+ * frontier promotion. Counting workhorse/researcher answers would let cheap
+ * polling loops trip the frontier rung (see 2026-12-16 release-session
+ * incident). Stateless, like answersThisTurn. */
+function strongAnswersThisTurn(messages: readonly Message[]): number {
+	let count = 0;
+	for (let i = lastUserIndex(messages) + 1; i < messages.length; i++) {
+		if (messages[i].role === "assistant" && fullModelId(messages[i]) === CONFIG!.models.strong) count++;
+	}
+	return count;
+}
+
 /** Text of the second-most-recent user message — the previous turn's prompt,
  * for the stickySession topic-pivot question. */
 function previousUserText(messages: readonly Message[]): string {
