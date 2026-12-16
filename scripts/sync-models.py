@@ -179,7 +179,7 @@ def parse_benchlm(markdown: str) -> list[BenchEntry]:
                 slug=m.group(3).strip(),
                 score=float(m.group(7)),
                 output_price=out_price,
-                supported="supported" in m.group(9).lower(),
+                supported=re.match(r"^\s*supported\b", m.group(9).lower()) is not None,
             )
         )
     if not entries:
@@ -408,6 +408,11 @@ def self_check() -> None:
     )
     bench = parse_benchlm(sample_md)
     assert len(bench) == 7
+    neg_bench = parse_benchlm(
+        "| 91 | [Nope](/models/nope) | X | Proprietary | 128K | 50.0 | $10.00 | Not supported |\n"
+        "| 92 | [Nope2](/models/nope2) | X | Proprietary | 128K | 49.0 | $10.00 | Unsupported |"
+    )
+    assert all(not entry.supported for entry in neg_bench), neg_bench
 
     sample_or = {
         "data": [
@@ -486,7 +491,10 @@ def main() -> int:
     settings_cfg = json.loads(settings_old) if settings_old is not None else None
 
     live_models = discover_models(provider)
-    bench_entries = parse_benchlm(http_get_text(BENCHLM_URL))
+    try:
+        bench_entries = parse_benchlm(http_get_text(BENCHLM_URL))
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise RuntimeError(f"BenchLM fetch failed: {exc}") from exc
     try:
         price_entries = parse_openrouter(json.loads(http_get_text(OPENROUTER_URL)))
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:

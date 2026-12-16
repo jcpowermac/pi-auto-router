@@ -56,6 +56,8 @@ const lastChars = (text, max) => String(text ?? "").slice(-max);
 /** Run `fn` over `items` with at most `concurrency` calls in flight, keeping order. */
 const mapLimit = async (items, concurrency, fn) => {
 	const results = new Array(items.length);
+	// A non-finite call from library code would make the Array.from length NaN.
+	const limit = Number.isFinite(concurrency) ? Math.max(1, Math.floor(concurrency)) : 4;
 	let next = 0;
 	const worker = async () => {
 		while (next < items.length) {
@@ -63,7 +65,7 @@ const mapLimit = async (items, concurrency, fn) => {
 			results[index] = await fn(items[index], index);
 		}
 	};
-	await Promise.all(Array.from({ length: Math.min(Math.max(1, Math.floor(concurrency)), items.length) }, worker));
+	await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
 	return results;
 };
 
@@ -186,7 +188,7 @@ const isValidProbs = (probs) => {
 
 const readWireAnswer = (question, answer) => {
 	if (question.type === "bool") {
-		const probability = answer.probabilities?.yes ?? answer.noul;
+		const probability = answer.probabilities?.yes;
 		return isProbability(probability) ? { type: "bool", probability } : undefined;
 	}
 	if (question.type === "score") {

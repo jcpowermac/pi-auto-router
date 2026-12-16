@@ -24,6 +24,7 @@ a turn ends at each user message. Malformed lines are skipped, never fatal.
 Usage:
     python3 scripts/session-audit.py
     python3 scripts/session-audit.py --thresholds 10,20,50 --json
+    python3 scripts/session-audit.py --exclude-models prov/auditor,prov/strong
     python3 scripts/session-audit.py --dump-turns /tmp/turns.jsonl
     python3 scripts/session-audit.py --self-check
 
@@ -86,7 +87,9 @@ def session_turns(path):
             elif current is None:
                 continue
             elif role == "assistant":
-                model = message.get("model") if isinstance(message.get("model"), str) else "unknown"
+                raw_model = message.get("model") if isinstance(message.get("model"), str) else "unknown"
+                provider = message.get("provider") if isinstance(message.get("provider"), str) else ""
+                model = f"{provider}/{raw_model}" if provider and not raw_model.startswith(provider + "/") else raw_model
                 current["answers"][model] = current["answers"].get(model, 0) + 1
                 current["finished"] = message.get("stopReason") == "stop"
             elif role == "toolResult" and message.get("isError"):
@@ -170,7 +173,7 @@ def subagent_runs(root):
     return runs
 
 
-def analyse(root, thresholds):
+def analyse(root, thresholds, exclude_models=frozenset()):
     sessions = main_session_files(root)
     all_turns = []
     per_session = []
@@ -206,20 +209,26 @@ def analyse(root, thresholds):
 
     # Session struggle memory: two completed long turns on the same model. The
     # last turn of a session is not complete (no next user message closes it).
+    # Mirrors struggleRepeats(): one model per turn — the turn's longest — and
+    # `--exclude-models` drops the tiers the router never promotes from (its
+    # auditor is skipped outright, and a strong turn is a no-op at the call
+    # site). Without those exclusions the count reads high.
     long_threshold = thresholds[0]
     struggle_sessions = 0
     struggle_models = set()
     for turns in per_session:
         long_turns = {}
         for turn in turns[:-1]:
-            for model, count in turn["answers"].items():
-                if count >= long_threshold:
-                    long_turns[model] = long_turns.get(model, 0) + 1
-                    struggle_models.add(model)
+            longest = max(turn["answers"].items(), key=lambda item: item[1], default=None)
+            if longest is None or longest[1] < long_threshold or longest[0] in exclude_models:
+                continue
+            long_turns[longest[0]] = long_turns.get(longest[0], 0) + 1
+            struggle_models.add(longest[0])
         if any(count >= 2 for count in long_turns.values()):
             struggle_sessions += 1
     struggle_report = {
         "threshold": long_threshold,
+        "excluded": sorted(exclude_models),
         "sessions": struggle_sessions,
         "sessionsTotal": len(sessions),
         "models": sorted(struggle_models),
@@ -262,6 +271,7 @@ def render(report):
         "Repeat struggle (>= 2 completed long turns on one model)",
         f"  long turn = >={report['struggle']['threshold']} answers  sessions {report['struggle']['sessions']}"
         f" of {report['struggle']['sessionsTotal']}"
+        + (f"  excluded: {', '.join(report['struggle']['excluded'])}" if report["struggle"]["excluded"] else "")
         + (f"  models: {', '.join(report['struggle']['models'])}" if report["struggle"]["models"] else ""),
         "Subagent runs (subagent-artifacts)",
         f"  runs {report['subagents']['runs']}  answers/run: {format_spread(report['subagents']['answers'])}",
@@ -351,6 +361,9 @@ def self_check():
     assert report["bailouts"]["toolErrors"]["total"] == 1, report["bailouts"]["toolErrors"]
     assert report["struggle"]["sessions"] == 1, report["struggle"]
     assert report["struggle"]["models"] == ["m1"], report["struggle"]["models"]
+    excluded_report = analyse(root, [2, 5], frozenset(["m1"]))
+    assert excluded_report["struggle"]["sessions"] == 0, excluded_report["struggle"]
+    assert excluded_report["struggle"]["models"] == [], excluded_report["struggle"]
     assert report["subagents"]["runs"] == 2, report["subagents"]["runs"]
     assert report["subagents"]["agents"]["reviewer"]["answers"]["max"] == 3, report["subagents"]["agents"]
     assert report["subagents"]["virtualModels"] == ["prov/auto:low"], report["subagents"]["virtualModels"]
@@ -377,6 +390,7 @@ def main():
     parser.add_argument("--sessions", default="~/.pi/agent/sessions", help="Pi sessions directory (leading ~ expands)")
     parser.add_argument("--thresholds", default="10,20,50", help="comma-separated answer counts to score (default 10,20,50)")
     parser.add_argument("--json", action="store_true", help="machine output")
+    parser.add_argument("--exclude-models", default="", help="comma-separated model ids the router never promotes from (its auditor, and strong); keeps the struggle count in step with struggleRepeats()")
     parser.add_argument("--dump-turns", metavar="PATH", help="write one {prompt, answers} JSONL line per turn and exit")
     parser.add_argument("--self-check", action="store_true", help="run the built-in asserts and exit")
     args = parser.parse_args()
@@ -396,7 +410,8 @@ def main():
     if not thresholds:
         parser.error("--thresholds needs at least one count")
 
-    report = analyse(root, thresholds)
+    exclude_models = {value.strip() for value in args.exclude_models.split(",") if value.strip()}
+    report = analyse(root, thresholds, frozenset(exclude_models))
     print(json.dumps({"sessions": str(root), **report}, indent=2) if args.json else render(report))
 
 

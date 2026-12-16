@@ -74,6 +74,12 @@ def main():
         return
     if not args.model:
         parser.error("--model is required")
+    # Mirror the router's own guards (numberOr clamps these): a zero cost would
+    # divide by zero, and a model id without a slash can never match a log line.
+    if args.cost_per_request <= 0:
+        parser.error("--cost-per-request must be greater than 0")
+    if "/" not in args.model:
+        parser.error('--model must be "provider/model-id", as frontier.model is configured')
 
     today = datetime.datetime.now(datetime.timezone.utc).date()
     log_path = Path(args.log).expanduser()

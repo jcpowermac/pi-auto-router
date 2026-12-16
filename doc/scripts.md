@@ -10,6 +10,7 @@ python3 scripts/frontier-spend.py --self-check
 python3 scripts/session-audit.py --self-check
 python3 scripts/router-insights.py --self-check
 python3 scripts/judge.py --self-check
+uv run scripts/sync-models.py --self-check
 ```
 
 ## check-types.mjs
@@ -22,7 +23,7 @@ npm run typecheck
 
 ## check-doc-sync.py
 
-Verify the `## Full file` code block in [design.md](design.md) is byte-identical to `extensions/auto-router.ts`. Exit 0 = in sync. Run it after any edit to the router and re-embed the file. Run via `npm run check:doc`.
+Verify the `## Full file` code block in [design.md](design.md) is byte-identical to `extensions/auto-router.ts`, and that the shared classifier question strings in `bench/bench-router.py` still match the router. Exit 0 = in sync. Run it after any edit to the router and re-embed the file. Run via `npm run check:doc`.
 
 ```bash
 python3 scripts/check-doc-sync.py
@@ -30,18 +31,21 @@ python3 scripts/check-doc-sync.py
 
 ## frontier-spend.py
 
-Report this month's frontier routes from the decision log (`~/.pi/agent/auto-router.jsonl`) — the same counting rule as `frontierRequestsThisMonth` in the router (UTC month prefix of `ts`, `routed` equal to the frontier model id). Answers how much of the monthly allowance the frontier seat has used.
+Report this month's frontier routes from the decision log (`~/.pi/agent/auto-router.jsonl`) — the same counting rule as `frontierRequestsThisMonth` in the router (UTC month prefix of `ts`, `routed` equal to the frontier model id). Answers how much of the monthly allowance the frontier seat has used. Always exits 0 on a report (`--model` must be `provider/model-id`; `--cost-per-request` must be `> 0`).
 
 ```bash
 python3 scripts/frontier-spend.py --model <provider/model-id> [--log ~/.pi/agent/auto-router.jsonl] [--budget-usd 300] [--cost-per-request 2]
+python3 scripts/frontier-spend.py --self-check
 ```
 
 ## session-audit.py
 
-Calibrate the escalation thresholds against a real Pi sessions directory (`~/.pi/agent/sessions` by default): per-turn assistant-answer counts (median/p90/p99/max, share of turns reaching each candidate threshold), human mid-turn bail-outs (ground truth for "the model was struggling"), and sessions with two or more completed long turns on one model (how often session struggle memory would fire). Also `--dump-turns` to feed `bench/calibrate-predicted-long.mjs`.
+Calibrate the escalation thresholds against a real Pi sessions directory (`~/.pi/agent/sessions` by default): per-turn assistant-answer counts (median/p90/p99/max, share of turns reaching each candidate threshold), human mid-turn bail-outs (ground truth for "the model was struggling"), sessions with two or more completed long turns on one model (one longest model per turn, matching `struggleRepeats()`; pass `--exclude-models` with your auditor and strong model ids for exact router parity), and subagent run lengths. Also `--dump-turns` to feed `bench/calibrate-predicted-long.mjs`.
 
 ```bash
-python3 scripts/session-audit.py [--sessions-dir ~/.pi/agent/sessions]
+python3 scripts/session-audit.py [--sessions ~/.pi/agent/sessions] [--thresholds 10,20,50] [--exclude-models <id1,id2>] [--json]
+python3 scripts/session-audit.py --dump-turns /tmp/turns.jsonl
+python3 scripts/session-audit.py --self-check
 ```
 
 ## router-insights.py
@@ -80,18 +84,23 @@ Four sections:
    (`cacheRead / (input + cacheRead + cacheWrite)`) across routed sessions, and
    mid-turn human bail-outs on routed sessions.
 
-Legacy log lines without `sessionId`, `pPivot`, or `event` are skipped, never
-fatal, and the report always exits 0.
+Legacy log lines without `sessionId`, `pPivot`, or `event` are still counted
+where their fields allow — only the session join and pivot spreads skip them
+(on mixed-era logs the keep rate reads high because pre-upgrade pivots left no
+trace). Malformed lines and missing files are skipped, never fatal, and the
+report always exits 0.
 
 ## judge.py
 
 `scripts/judge.py` scores adjacent pairs of candidate answers with the same
 local classifier — one `better: a|b|tie` question plus a `confidence` question
-per pair, no tokens generated — and prints per-pair probabilities and the
-verdict; ties and low-confidence pairs count as ties.
+per pair (confidence threshold `0.5`), no tokens generated — and prints
+per-pair probabilities and the verdict; ties and low-confidence pairs count as
+ties. Exits non-zero on classifier or I/O failure.
 
 ```bash
-python3 scripts/judge.py --task "Summarize the migration plan." --answer a.txt --answer b.txt
+python3 scripts/judge.py --task "Summarize the migration plan." --answer a.txt --answer b.txt [--url <url>] [--model <id>] [--key <key>]
+python3 scripts/judge.py --self-check
 ```
 
 To wire it as a council/subagent judge, have the reviewing agent shell out to
@@ -105,11 +114,12 @@ this script and gate on the `verdict:` line instead of writing its own critique.
 idea for pi-subagents review flows, with one addition: **position debiasing**.
 Every adjacent pair is asked twice — (A,B) and (B,A) — and the probabilities
 are averaged per side, so a classifier's "always pick the first answer" bias
-cancels out; a side wins only when the averaged P(sure) ≥ 0.6 and its debiased
-probability beats both the opponent and `tie`.
+cancels out; a side wins only when the averaged P(sure) ≥ `0.6` (`sureThreshold`)
+and its debiased probability beats both the opponent and `tie`. Prints JSON and
+exits 0; classifier failures are recorded per pair rather than throwing.
 
 ```bash
-node scripts/review-gate.mjs judge --task "Summarize the migration plan." --candidate a.txt --candidate b.txt
+node scripts/review-gate.mjs judge --task "Summarize the migration plan." --candidate a.txt --candidate b.txt [--url <url>] [--model <id>] [--key <key>]
 ```
 
 ### review subcommand — gate a review loop
@@ -120,11 +130,11 @@ and the review output to 8 000 chars (tail), asks one `ship|minor_nits_only|
 blocking_defect` question, and prints `{ action, verdict, pBlocking, pNits,
 pShip }`. `action` is `rerun_worker` iff the classifier stopped cleanly and
 P(blocking_defect) ≥ `--threshold` (default 0.6); on any classifier failure you
-get `{ action: "error", errorMessage }` and decide explicitly. `--review -`
-reads the review from stdin.
+get `{ action: "error", errorMessage }` (still exit 0) and decide explicitly.
+`--review -` reads the review from stdin.
 
 ```bash
-node scripts/review-gate.mjs review --review review.txt --diff my.diff | jq -r .action
+node scripts/review-gate.mjs review --review <file|-> [--diff my.diff] [--threshold 0.6] [--url <url>] [--model <id>] [--key <key>] | jq -r .action
 ```
 
 ## codemode-triage.mjs
@@ -135,15 +145,19 @@ comments (`reviews`), or retrieved passages (`passages`). Usable as a library
 (`triageProwLogs`, `triageReviewComments`, `filterPassages` — pass any
 `(context) => Promise<ClassifierResult>`, e.g. `models.classify`) or as a CLI;
 a batch never fails because one item did — failures are counted, not thrown.
+`prow` and `reviews` return `{ actionable, filteredOut, errors }`; `passages`
+requires a claim (`--claim` or `input.claim`) and returns
+`{ passages, droppedCount, errors }`.
 
 ```bash
-node scripts/codemode-triage.mjs --mode prow --input ci-failures.json
+node scripts/codemode-triage.mjs --mode prow|reviews|passages --input <file.json> [--claim <text>] [--threshold 0.5] [--concurrency 4] [--url <url>] [--model <id>] [--key <key>]
 ```
 
 ## sync-models.py
 
-Rank live gateway models against BenchLM overall rankings and OpenRouter pricing, then propose updates to `~/.pi/agent/auto-router.json` (`models.*`, `frontier.*`) and `~/.pi/agent/settings.json` (`subagents.*`, `modelThinkingLevels`). Discovers models live via `pi --list-models` (which runs pi-inference-gateway); prints a plan, applies nothing without your confirmation. Run with `uv run scripts/sync-models.py` (inline script metadata, Python ≥ 3.11, stdlib only).
+Rank live gateway models against BenchLM overall rankings and OpenRouter pricing, then propose updates to `~/.pi/agent/auto-router.json` (`models.*`, `frontier.*`) and `~/.pi/agent/settings.json` (`subagents.*`, `modelThinkingLevels`). Discovers models live via `pi --list-models` (which runs pi-inference-gateway). Defaults to **dry-run** (prints the plan and diff); pass `--apply` to write changes (creates timestamped `.bak` backups first). BenchLM is required (a fetch failure aborts before any write); OpenRouter failure warns and falls back to BenchLM output-price estimates. Run with `uv run scripts/sync-models.py` (inline script metadata, Python ≥ 3.11, stdlib only).
 
 ```bash
-uv run scripts/sync-models.py
+uv run scripts/sync-models.py [--apply] [--auto-router <path>] [--settings <path>] [--provider <id>] [--tie-band 1.5]
+uv run scripts/sync-models.py --self-check
 ```

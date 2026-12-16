@@ -20,9 +20,10 @@ Reads the router's decision log (`~/.pi/agent/auto-router.jsonl`) and, when a
                    prompt-cache hit ratio (cacheRead / (input + cacheRead +
                    cacheWrite)) of routed sessions, with mid-turn bail-outs.
 
-Every read is tolerant: malformed JSONL lines, missing files, and legacy
-pre-upgrade log lines (no `sessionId`, `pPivot`, `event`, or `latencyMs`) are
-skipped rather than fatal.
+Every read is tolerant: malformed JSONL lines and missing files are skipped
+rather than fatal. Legacy pre-upgrade log lines (no `sessionId`, `pPivot`,
+`event`, or `latencyMs`) are still counted where their fields allow — only the
+session join and pivot spreads skip them.
 
 Usage:
     python3 scripts/router-insights.py
@@ -210,7 +211,7 @@ def session_usage(path):
                 if isinstance(usage, dict):
                     for field in totals:
                         value = usage.get(field)
-                        totals[field] += value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+                        totals[field] += value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else 0
                 finished = message.get("stopReason") == "stop"
         elif kind == "model_change" and not finished:
             bailouts += 1
