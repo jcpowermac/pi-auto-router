@@ -1307,8 +1307,11 @@ function struggleRepeats(messages: readonly Message[], threshold: number): { mod
 			}
 			if (longest !== undefined) completed.set(longest, (completed.get(longest) ?? 0) + 1);
 			turn = new Map();
-		} else if (message.role === "assistant" && message.model && message.model !== CONFIG!.models.auditor) {
-			turn.set(message.model, (turn.get(message.model) ?? 0) + 1);
+		} else if (message.role === "assistant") {
+			// Assistant messages carry a bare model id at route time, so the full
+			// id must be rebuilt to match the prefixed config ids.
+			const full = fullModelId(message);
+			if (full && full !== CONFIG!.models.auditor) turn.set(full, (turn.get(full) ?? 0) + 1);
 		}
 	}
 	let found: { model: string; count: number } | null = null;
@@ -1676,8 +1679,8 @@ export default function (pi: ExtensionAPI) {
 			const struggle = verdict ? struggleRepeats(request.messages, CONFIG.escalateAfterRequests) : null;
 			if (
 				struggle &&
-				// Both sides are full "provider/model-id" strings: real assistant
-				// messages carry `message.model` that way, like the config does.
+				// Both sides are full "provider/model-id" strings: struggleRepeats
+				// rebuilds them from the bare runtime id, like the config uses.
 				struggle.model === model &&
 				model !== CONFIG.models.strong
 			) {
