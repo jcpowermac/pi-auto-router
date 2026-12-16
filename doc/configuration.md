@@ -20,8 +20,8 @@ Everything machine-specific lives in `~/.pi/agent/auto-router.json` (copy [confi
 | `classifier.logCalls` | `true` | log one metadata-only `event: "classify"` line per classifier call (`provider`, `model`, `questionCount`, `stopReason`, `latencyMs`) to `logFile`; `false` stops it |
 | `escalateAfterRequests` | `10` | promote a still-running workhorse/researcher turn to the strong model after this many model replies; `0` disables; auditor exempt. The `10` is the code fallback when the key is omitted — `config.example.json` sets `25` alongside `loopGate` because 35.4% of healthy turns reach 10 answers (see [Why stickySession + loopGate](#why-stickysession--loopgate)) |
 | `promoteLongAt` | `0` | promote a fresh workhorse verdict to the strong model when its pComplex ≥ this (predicted-long promotion); `0` disables — the default: pComplex does not predict turn length; calibrate against your own history with `scripts/session-audit.py --dump-turns` then `bench/calibrate-predicted-long.mjs` if you want it on |
-| `frontier.model` | *(unset)* | optional paid tier (`provider/model-id`); omit the whole block to stay free-only |
-| `frontier.afterRequests` | `50` | marathon backstop: move a turn still running after this many answers to the frontier model, budget permitting; `0` disables |
+| `frontier.model` | *(unset)* | optional paid tier (`provider/model-id`); omit the whole block to stay free-only. `stickySession` never keeps or steers into it |
+| `frontier.afterRequests` | `50` | marathon backstop: move a turn whose `models.strong` answers reach this count to the frontier model, budget permitting; only strong answers count, so cheap poll loops never reach it. The `50` is the code fallback when the key is omitted — `config.example.json` sets `20`; `0` disables |
 | `frontier.budgetUsd` | `300` | monthly frontier budget |
 | `frontier.assumedCostPerRequestUsd` | `2` | assumed cost per frontier request; `budgetUsd / this` is the monthly request cap (default 150) |
 | `threshold` | `0.5` | route up when P(option) ≥ threshold |
@@ -36,11 +36,11 @@ Everything machine-specific lives in `~/.pi/agent/auto-router.json` (copy [confi
 | `tags.enabled` | *(unset)* | optional multi-label guardrail tags, answered in the same classifier pass and logged per fresh turn (see [design.md](design.md)); delete the block to disable |
 | `tags.list` | *(unset)* | tag names to ask; known: `touches_auth`, `touches_database`, `touches_deploy`, `security_sensitive`, `docs_only`. Unknown names are dropped with one warning; a missing answer logs `unknown` instead of failing the turn |
 | `loopGate.enabled` | *(unset)* | optional mid-turn loop check; delete the block or set `false` to disable (see [design.md](design.md) § Loop gate) |
-| `loopGate.afterRequests` | `12` | answers in one turn before a loop check can fire |
+| `loopGate.afterRequests` | `12` | answers in one turn before a loop check can fire; after a workhorse→strong hop only the strong segment's answers count |
 | `loopGate.afterErrors` | `2` | failed tool results that trigger a check even before `afterRequests` is reached, whichever comes first |
-| `loopGate.threshold` | `0.7` | P(looping) at or above this escalates the turn to the strong model; anything else — a classifier outage included — stays sticky |
+| `loopGate.threshold` | `0.7` | P(looping) at or above this escalates the turn one rung up — workhorse/researcher → strong, strong → frontier while the monthly budget lasts; anything else — a classifier outage included — stays sticky |
 | `loopGate.cooldownRequests` | `6` | answers a verdict buys before the next check, so a progressing turn is not re-asked every request |
-| `loopGate.identicalErrorLimit` | `2` | consecutive identical failed calls to one tool (same name and arguments) escalate the turn to the strong model immediately — 0 ms, no classifier call; `0` disables |
+| `loopGate.identicalErrorLimit` | `2` | consecutive identical failed calls to one tool (same name and arguments) escalate the turn one rung up immediately — 0 ms, no classifier call; `0` disables |
 | `stickySession.enabled` | *(unset)* | optional session stickiness; delete the block or set `false` to disable. On a fresh, non-escalated turn with a previous model in state, the same classifier pass answers a topic-pivot question |
 | `stickySession.pivotThreshold` | `0.6` | P(new_topic) below this keeps the previous turn's model (preserving its prompt cache), unless the verdict is complex and the kept model is the workhorse |
 

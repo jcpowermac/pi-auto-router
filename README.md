@@ -43,10 +43,13 @@ Everything else is reliability plumbing so a classifier problem never breaks a t
   resets the count. Auditor (judge) models are exempt: long turns are normal for
   them.
 - **optional paid frontier**: with a `frontier` block configured, the rescue has
-  one more rung — a turn still going after `frontier.afterRequests` answers
-  (default 50) moves to the paid seat while the month's budget lasts, and
-  selecting level `max` goes there on demand. The classifier never picks it; see
-  [doc/cost-tier.md](doc/cost-tier.md).
+  more than one rung. `frontier.afterRequests` **strong-model** answers in one
+  turn (code default 50, `20` in `config.example.json`) moves the turn to the
+  paid seat while the month's budget lasts, and the symptom guards promote a
+  turn from strong to frontier once the strong model itself is stuck. Selecting
+  level `max` goes there on demand: `max` pins that turn, though a later
+  non-`max` turn may route away again, because the frontier is never kept across
+  turns. The classifier never picks it; see [doc/cost-tier.md](doc/cost-tier.md).
 - every decision is logged to a local JSONL file for later tuning
 
 All machine-specific configuration (your provider, model IDs, classifier key) lives

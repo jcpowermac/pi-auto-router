@@ -8,9 +8,9 @@
 		"auditor": "anthropic/claude-sonnet-4-5"
 	},
 	"frontier": {
-		"$comment": "Optional paid tier, normally your strongest and most expensive model. Two rules reach it in normal operation — struggle (afterRequests answers in one turn) or a deliberate max selection — plus the last-resort catalog rescue when every free tier is gone (ungated but counted); capped at floor(budgetUsd / assumedCostPerRequestUsd) routes per UTC month. Keep frontier.model distinct from models.auditor — the budget counts routes by id. Delete the whole block to stay free-only.",
+		"$comment": "Optional paid tier, normally your strongest and most expensive model. Fires on 20 strong-model answers in one turn, or on the symptom guards when the strong model itself is stuck (identical failed calls / loopGate \"looping\" verdict), or on a deliberate max selection; capped at floor(budgetUsd / assumedCostPerRequestUsd) routes per UTC month. afterRequests counts only models.strong answers in this turn, so cheap poll loops never reach it, and both guards count only the strong segment. Code default (auto-router.ts:261) stays 50 — the absent-config marathon backstop, strong-scoped like the rest. stickySession never keeps or steers into the frontier. Keep frontier.model distinct from models.auditor — the budget counts routes by id. Delete the whole block to stay free-only.",
 		"model": "anthropic/claude-opus-4-5",
-		"afterRequests": 50,
+		"afterRequests": 20,
 		"budgetUsd": 300,
 		"assumedCostPerRequestUsd": 2
 	},
@@ -42,7 +42,7 @@
 		"list": ["touches_auth", "touches_database", "touches_deploy", "security_sensitive", "docs_only"]
 	},
 	"loopGate": {
-		"$comment": "Optional mid-turn loop check (see doc/design.md). After afterRequests answers in one turn — or afterErrors failed tool results, whichever comes first — the classifier sees a short turn trace and answers one question: progressing or looping. P(looping) >= threshold escalates the turn to the strong model; anything else (including a classifier outage) keeps the sticky model. A verdict buys cooldownRequests answers before the next check. identicalErrorLimit: that many consecutive identical failed calls to one tool (same name and arguments) escalate immediately, in 0 ms with no classifier call; 0 disables. Every check is logged as event:loop_check. Runs only when the sticky model is not already strong/auditor/frontier. Delete the block or set enabled false for today's behavior.",
+		"$comment": "Optional mid-turn loop check (see doc/design.md). After afterRequests answers in one turn — or afterErrors failed tool results, whichever comes first — the classifier sees a short turn trace and answers one question: progressing or looping. P(looping) >= threshold promotes the turn one rung up — workhorse/researcher to strong, strong to frontier while the monthly budget lasts; anything else (including a classifier outage) keeps the sticky model. A verdict buys cooldownRequests answers before the next check. identicalErrorLimit: that many consecutive identical failed calls to one tool (same name and arguments) escalate one rung up immediately, in 0 ms with no classifier call; 0 disables. Every check is logged as event:loop_check. Runs only when the sticky model is not already auditor/frontier. Delete the block or set enabled false for today's behavior.",
 		"enabled": true,
 		"afterRequests": 12,
 		"afterErrors": 2,

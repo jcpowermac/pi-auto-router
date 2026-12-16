@@ -36,8 +36,9 @@ two kinds of verdicts:
   mid-turn trigger; `escalateAfterRequests` is the blunt backstop; identical
   failed tool calls escalate deterministically with no classifier call.
 - **The classifier never picks the frontier seat.** It is reached only by
-  `max`, by the `frontier.afterRequests` backstop, and by the ungated
-  catalog rescue (counted, never chosen by routing rules).
+  `max`, by the `frontier.afterRequests` strong-answer backstop, by the symptom
+  guards once the strong model itself is stuck, and by the ungated catalog
+  rescue (counted, never chosen by routing rules).
 - **Every verdict is logged** to `~/.pi/agent/auto-router.jsonl` (`source`,
   `routed`, probabilities, `pPivot`/`stickyKept`/`latencyMs` when present), and
   joined to pi's own session records by `scripts/router-insights.py` for
